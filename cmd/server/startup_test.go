@@ -23,7 +23,6 @@ func TestStartupFailureExits(t *testing.T) {
 	}
 	t.Setenv("TEST_SERVER_PORT", port)
 	t.Setenv("AUTH_TOKEN", "test-startup-token")
-	t.Setenv("ENABLE_2FA_GATE", "false")
 	t.Setenv("WORKSPACE_PATH", t.TempDir())
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

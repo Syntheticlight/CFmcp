@@ -30,6 +30,30 @@ func TestLoadDotEnvPreservesExistingEnvironment(t *testing.T) {
 	}
 }
 
+func TestLoadDotEnvHandlesBOMAndCRLF(t *testing.T) {
+	tmp := t.TempDir()
+	envFile := filepath.Join(tmp, ".env")
+	raw := "\xef\xbb\xbfCFMCP_TEST_BOM=ok\r\nCFMCP_TEST_CRLF=\"value\"\r\n"
+	if err := os.WriteFile(envFile, []byte(raw), 0600); err != nil {
+		t.Fatalf("write BOM/CRLF env: %v", err)
+	}
+	_ = os.Unsetenv("CFMCP_TEST_BOM")
+	_ = os.Unsetenv("CFMCP_TEST_CRLF")
+	t.Cleanup(func() {
+		_ = os.Unsetenv("CFMCP_TEST_BOM")
+		_ = os.Unsetenv("CFMCP_TEST_CRLF")
+	})
+
+	loadDotEnv(envFile)
+
+	if got := os.Getenv("CFMCP_TEST_BOM"); got != "ok" {
+		t.Fatalf("expected BOM-prefixed key to load as 'ok', got %q", got)
+	}
+	if got := os.Getenv("CFMCP_TEST_CRLF"); got != "value" {
+		t.Fatalf("expected CRLF value to load cleanly, got %q", got)
+	}
+}
+
 func TestLoadDotEnvTightensFilePermissions(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Windows permissions use ACLs rather than Unix mode bits")
@@ -53,17 +77,14 @@ func TestLoadDotEnvTightensFilePermissions(t *testing.T) {
 	}
 }
 
-func TestValidateSecurityConfigRejectsIncomplete2FA(t *testing.T) {
-	if err := validateSecurityConfig("", false, ""); err == nil {
+func TestValidateSecurityConfig(t *testing.T) {
+	if err := validateSecurityConfig(""); err == nil {
 		t.Fatal("expected missing AUTH_TOKEN to be rejected")
 	}
-	if err := validateSecurityConfig("token", true, ""); err == nil {
-		t.Fatal("expected enabled 2FA without TOTP_SECRET to be rejected")
+	if err := validateSecurityConfig("   "); err == nil {
+		t.Fatal("expected whitespace-only AUTH_TOKEN to be rejected")
 	}
-	if err := validateSecurityConfig("token", false, ""); err != nil {
-		t.Fatalf("disabled 2FA should not require a TOTP secret: %v", err)
-	}
-	if err := validateSecurityConfig("token", true, "JBSWY3DPEHPK3PXP"); err != nil {
-		t.Fatalf("complete 2FA configuration should be accepted: %v", err)
+	if err := validateSecurityConfig("token"); err != nil {
+		t.Fatalf("non-empty token should be accepted: %v", err)
 	}
 }

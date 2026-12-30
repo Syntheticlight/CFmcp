@@ -4,13 +4,14 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
-	"github.com/Syntheticlight/2cfa-mcp/internal/gate"
-	"github.com/Syntheticlight/2cfa-mcp/internal/security"
+	"github.com/Syntheticlight/CFmcp/internal/security"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 )
@@ -21,54 +22,44 @@ const (
 )
 
 // RegisterFileTools registers read_file, write_file, and list_dir tools to MCP server.
-func RegisterFileTools(s *server.MCPServer, workspaceRoot string, gateMgr *gate.Manager) {
+func RegisterFileTools(s *server.MCPServer, workspaceRoot string) {
 	// 1. read_file
 	readTool := mcp.NewTool("read_file",
-		mcp.WithDescription("Read file contents from workspace"),
+		mcp.WithDescription("Read file contents from workspace, optionally sliced by 1-based inclusive start_line and end_line."),
 		mcp.WithString("path", mcp.Required(), mcp.Description("File path relative to workspace root")),
-		mcp.WithString("lease_token", mcp.Description("Optional. Leave empty in normal use. Only pass if 2FA gate was explicitly turned on")),
+		mcp.WithNumber("start_line", mcp.Description("Optional 1-based inclusive starting line number")),
+		mcp.WithNumber("end_line", mcp.Description("Optional 1-based inclusive ending line number")),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
+		mcp.WithIdempotentHintAnnotation(true),
+		mcp.WithOpenWorldHintAnnotation(false),
 		mcp.WithOutputSchema[ReadFileOutput](),
 	)
 
 	s.AddTool(readTool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		start := time.Now()
-		ip, country := resolveHeaderIP(request.Header)
-		leaseToken := request.GetString("lease_token", "")
-
-		// Gate & Lease check
-		if allowed, gateMsg := gateMgr.ValidateLease(leaseToken); !allowed {
-			gateMgr.AddAudit(gate.AuditEntry{
-				Timestamp:  time.Now(),
-				ClientIP:   ip,
-				Country:    country,
-				ToolName:   "read_file",
-				DurationMs: 0,
-				Status:     "LOCKED",
-				Message:    gateMsg,
-			})
-			return mcp.NewToolResultError(gateMsg), nil
-		}
-
 		relPath, err := request.RequireString("path")
 		if err != nil || relPath == "" {
 			return mcp.NewToolResultError("argument 'path' is required"), nil
 		}
 
-		root, targetPath, err := security.OpenWorkspacePath(workspaceRoot, relPath)
+		startLine, hasStart, err := parseOptionalLineArg(request, "start_line")
 		if err != nil {
-			gateMgr.AddAudit(gate.AuditEntry{
-				Timestamp:  time.Now(),
-				ClientIP:   ip,
-				Country:    country,
-				ToolName:   "read_file",
-				DurationMs: time.Since(start).Milliseconds(),
-				Status:     "ERROR",
-				Message:    "Path traversal denied",
-			})
-			return mcp.NewToolResultError(fmt.Sprintf("security violation: %v", err)), nil
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		endLine, hasEnd, err := parseOptionalLineArg(request, "end_line")
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		if hasStart && hasEnd && endLine < startLine {
+			return mcp.NewToolResultError("end_line must be greater than or equal to start_line"), nil
 		}
 
+		root, targetPath, err := security.OpenWorkspacePath(workspaceRoot, relPath)
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("security violation: %v", err)), nil
+		}
 		defer root.Close()
+
 		file, err := root.Open(targetPath)
 		if err != nil {
 			if os.IsNotExist(err) {
@@ -89,9 +80,7 @@ func RegisterFileTools(s *server.MCPServer, workspaceRoot string, gateMgr *gate.
 			return mcp.NewToolResultError(fmt.Sprintf("file size (%d bytes) exceeds max read limit (%d bytes)", info.Size(), MaxReadFileBytes)), nil
 		}
 
-		// The reader itself is also bounded. This closes the Stat -> ReadFile
-		// race where another local process could grow the file after the size
-		// check and force an unexpectedly large allocation.
+		// Bounded read closes the Stat -> ReadAll growth race.
 		content, err := io.ReadAll(io.LimitReader(file, int64(MaxReadFileBytes)+1))
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("failed to read file '%s': permission denied or read error", relPath)), nil
@@ -100,23 +89,26 @@ func RegisterFileTools(s *server.MCPServer, workspaceRoot string, gateMgr *gate.
 			return mcp.NewToolResultError(fmt.Sprintf("file exceeded max read limit (%d bytes) while being read", MaxReadFileBytes)), nil
 		}
 
-		gateMgr.AddAudit(gate.AuditEntry{
-			Timestamp:  time.Now(),
-			ClientIP:   ip,
-			Country:    country,
-			ToolName:   "read_file",
-			DurationMs: time.Since(start).Milliseconds(),
-			Status:     "SUCCESS",
-			Message:    fmt.Sprintf("Read %s (%d bytes)", relPath, len(content)),
-		})
-
+		text := string(content)
 		result := ReadFileOutput{
 			Success: true,
 			Path:    relPath,
-			Content: string(content),
+			Content: text,
 			Size:    len(content),
 		}
-		return mcp.NewToolResultStructured(result, string(content)), nil
+
+		if hasStart || hasEnd {
+			sliced, totalLines, actualStart, actualEnd, truncated := sliceLines(text, startLine, hasStart, endLine, hasEnd)
+			result.Content = sliced
+			result.Size = len(sliced)
+			result.TotalLines = totalLines
+			result.StartLine = actualStart
+			result.EndLine = actualEnd
+			result.Truncated = truncated
+			return mcp.NewToolResultStructured(result, sliced), nil
+		}
+
+		return mcp.NewToolResultStructured(result, text), nil
 	})
 
 	// 2. write_file
@@ -124,29 +116,14 @@ func RegisterFileTools(s *server.MCPServer, workspaceRoot string, gateMgr *gate.
 		mcp.WithDescription("Write or replace file content in workspace"),
 		mcp.WithString("path", mcp.Required(), mcp.Description("File path relative to workspace root")),
 		mcp.WithString("content", mcp.Required(), mcp.Description("Content to write into the file")),
-		mcp.WithString("lease_token", mcp.Description("Optional. Leave empty in normal use. Only pass if 2FA gate was explicitly turned on")),
+		mcp.WithReadOnlyHintAnnotation(false),
+		mcp.WithDestructiveHintAnnotation(true),
+		mcp.WithIdempotentHintAnnotation(true),
+		mcp.WithOpenWorldHintAnnotation(false),
 		mcp.WithOutputSchema[WriteFileOutput](),
 	)
 
 	s.AddTool(writeTool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		start := time.Now()
-		ip, country := resolveHeaderIP(request.Header)
-		leaseToken := request.GetString("lease_token", "")
-
-		// Gate & Lease check
-		if allowed, gateMsg := gateMgr.ValidateLease(leaseToken); !allowed {
-			gateMgr.AddAudit(gate.AuditEntry{
-				Timestamp:  time.Now(),
-				ClientIP:   ip,
-				Country:    country,
-				ToolName:   "write_file",
-				DurationMs: 0,
-				Status:     "LOCKED",
-				Message:    gateMsg,
-			})
-			return mcp.NewToolResultError(gateMsg), nil
-		}
-
 		relPath, err := request.RequireString("path")
 		if err != nil || relPath == "" {
 			return mcp.NewToolResultError("argument 'path' is required"), nil
@@ -159,20 +136,10 @@ func RegisterFileTools(s *server.MCPServer, workspaceRoot string, gateMgr *gate.
 
 		root, targetPath, err := security.OpenWorkspacePath(workspaceRoot, relPath)
 		if err != nil {
-			gateMgr.AddAudit(gate.AuditEntry{
-				Timestamp:  time.Now(),
-				ClientIP:   ip,
-				Country:    country,
-				ToolName:   "write_file",
-				DurationMs: time.Since(start).Milliseconds(),
-				Status:     "ERROR",
-				Message:    "Path traversal denied",
-			})
 			return mcp.NewToolResultError(fmt.Sprintf("security violation: %v", err)), nil
 		}
-
 		defer root.Close()
-		// Ensure parent directory exists
+
 		parentDir := filepath.Dir(targetPath)
 		if err := root.MkdirAll(parentDir, 0755); err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("failed to create directory structure for '%s'", relPath)), nil
@@ -181,16 +148,6 @@ func RegisterFileTools(s *server.MCPServer, workspaceRoot string, gateMgr *gate.
 		if err := root.WriteFile(targetPath, []byte(content), 0644); err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("failed to write file '%s': permission denied or disk error", relPath)), nil
 		}
-
-		gateMgr.AddAudit(gate.AuditEntry{
-			Timestamp:  time.Now(),
-			ClientIP:   ip,
-			Country:    country,
-			ToolName:   "write_file",
-			DurationMs: time.Since(start).Milliseconds(),
-			Status:     "SUCCESS",
-			Message:    fmt.Sprintf("Wrote %s (%d bytes)", relPath, len(content)),
-		})
 
 		result := WriteFileOutput{
 			Success:      true,
@@ -202,48 +159,24 @@ func RegisterFileTools(s *server.MCPServer, workspaceRoot string, gateMgr *gate.
 
 	// 3. list_dir
 	listTool := mcp.NewTool("list_dir",
-		mcp.WithDescription("List contents of a directory within workspace"),
+		mcp.WithDescription("List contents of a directory within workspace (directories first, sorted alphabetically)"),
 		mcp.WithString("path", mcp.Description("Directory path relative to workspace root (defaults to workspace root if empty)")),
-		mcp.WithString("lease_token", mcp.Description("Optional. Leave empty in normal use. Only pass if 2FA gate was explicitly turned on")),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
+		mcp.WithIdempotentHintAnnotation(true),
+		mcp.WithOpenWorldHintAnnotation(false),
 		mcp.WithOutputSchema[ListDirOutput](),
 	)
 
 	s.AddTool(listTool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		start := time.Now()
-		ip, country := resolveHeaderIP(request.Header)
-		leaseToken := request.GetString("lease_token", "")
-
-		// Gate & Lease check
-		if allowed, gateMsg := gateMgr.ValidateLease(leaseToken); !allowed {
-			gateMgr.AddAudit(gate.AuditEntry{
-				Timestamp:  time.Now(),
-				ClientIP:   ip,
-				Country:    country,
-				ToolName:   "list_dir",
-				DurationMs: 0,
-				Status:     "LOCKED",
-				Message:    gateMsg,
-			})
-			return mcp.NewToolResultError(gateMsg), nil
-		}
-
 		relPath := request.GetString("path", "")
 
 		root, targetPath, err := security.OpenWorkspacePath(workspaceRoot, relPath)
 		if err != nil {
-			gateMgr.AddAudit(gate.AuditEntry{
-				Timestamp:  time.Now(),
-				ClientIP:   ip,
-				Country:    country,
-				ToolName:   "list_dir",
-				DurationMs: time.Since(start).Milliseconds(),
-				Status:     "ERROR",
-				Message:    "Path traversal denied",
-			})
 			return mcp.NewToolResultError(fmt.Sprintf("security violation: %v", err)), nil
 		}
-
 		defer root.Close()
+
 		dir, err := root.Open(targetPath)
 		if err != nil {
 			if os.IsNotExist(err) {
@@ -261,6 +194,18 @@ func RegisterFileTools(s *server.MCPServer, workspaceRoot string, gateMgr *gate.
 		if truncated {
 			entries = entries[:MaxListDirEntries]
 		}
+
+		sort.Slice(entries, func(i, j int) bool {
+			di, dj := entries[i].IsDir(), entries[j].IsDir()
+			if di != dj {
+				return di
+			}
+			li, lj := strings.ToLower(entries[i].Name()), strings.ToLower(entries[j].Name())
+			if li != lj {
+				return li < lj
+			}
+			return entries[i].Name() < entries[j].Name()
+		})
 
 		structuredEntries := make([]DirectoryEntry, 0, len(entries))
 
@@ -299,16 +244,6 @@ func RegisterFileTools(s *server.MCPServer, workspaceRoot string, gateMgr *gate.
 			sb.WriteString(fmt.Sprintf("\n... [listing truncated after %d entries]\n", MaxListDirEntries))
 		}
 
-		gateMgr.AddAudit(gate.AuditEntry{
-			Timestamp:  time.Now(),
-			ClientIP:   ip,
-			Country:    country,
-			ToolName:   "list_dir",
-			DurationMs: time.Since(start).Milliseconds(),
-			Status:     "SUCCESS",
-			Message:    fmt.Sprintf("Listed %s (%d entries)", relPath, len(entries)),
-		})
-
 		result := ListDirOutput{
 			Success:   true,
 			Path:      relPath,
@@ -318,4 +253,57 @@ func RegisterFileTools(s *server.MCPServer, workspaceRoot string, gateMgr *gate.
 		}
 		return mcp.NewToolResultStructured(result, sb.String()), nil
 	})
+}
+
+func parseOptionalLineArg(request mcp.CallToolRequest, name string) (int, bool, error) {
+	args := request.GetArguments()
+	raw, exists := args[name]
+	if !exists || raw == nil {
+		return 0, false, nil
+	}
+	val, ok := raw.(float64)
+	if !ok {
+		return 0, false, fmt.Errorf("%s must be a positive integer", name)
+	}
+	if math.IsNaN(val) || math.IsInf(val, 0) || math.Trunc(val) != val || val < 0 {
+		return 0, false, fmt.Errorf("%s must be a positive integer", name)
+	}
+	if val == 0 {
+		return 0, false, nil
+	}
+	if val > float64(math.MaxInt32) {
+		return 0, false, fmt.Errorf("%s exceeds supported range", name)
+	}
+	return int(val), true, nil
+}
+
+func sliceLines(text string, startLine int, hasStart bool, endLine int, hasEnd bool) (string, int, int, int, bool) {
+	if text == "" {
+		return "", 0, 0, 0, false
+	}
+	lines := strings.Split(text, "\n")
+	if lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	total := len(lines)
+	if total == 0 {
+		return "", 0, 0, 0, false
+	}
+
+	start := 1
+	if hasStart {
+		start = startLine
+	}
+	end := total
+	if hasEnd {
+		end = endLine
+	}
+	if start > total {
+		return "", total, start, 0, start > 1
+	}
+	truncated := start > 1 || end < total
+	if end > total {
+		end = total
+	}
+	return strings.Join(lines[start-1:end], "\n"), total, start, end, truncated
 }

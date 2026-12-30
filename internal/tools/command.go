@@ -11,8 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Syntheticlight/2cfa-mcp/internal/gate"
-	"github.com/Syntheticlight/2cfa-mcp/internal/security"
+	"github.com/Syntheticlight/CFmcp/internal/security"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 )
@@ -24,7 +23,7 @@ const (
 )
 
 // RegisterCommandTool registers execute_command tool to MCP server.
-func RegisterCommandTool(s *server.MCPServer, workspaceRoot string, defaultTimeout time.Duration, gateMgr *gate.Manager) {
+func RegisterCommandTool(s *server.MCPServer, workspaceRoot string, defaultTimeout time.Duration) {
 	if defaultTimeout <= 0 {
 		defaultTimeout = DefaultExecTimeout
 	}
@@ -33,29 +32,17 @@ func RegisterCommandTool(s *server.MCPServer, workspaceRoot string, defaultTimeo
 		mcp.WithDescription("Execute a shell command starting in the workspace with strict timeout and bounded captured output. The shell inherits the server process OS permissions and is not a filesystem sandbox."),
 		mcp.WithString("command", mcp.Required(), mcp.Description("The shell command to execute")),
 		mcp.WithString("work_dir", mcp.Description("Optional sub-directory relative to workspace root")),
+		mcp.WithString("shell", mcp.Description("Optional shell override: 'cmd' or 'powershell' on Windows; 'sh' or 'bash' on Unix")),
 		mcp.WithNumber("timeout_seconds", mcp.Description("Optional execution timeout in seconds (e.g. 600 or 1800 for long tasks/downloads). Positive values are capped at 7 days; set -1 for unlimited")),
-		mcp.WithString("lease_token", mcp.Description("Optional. Leave empty in normal use. Only pass if 2FA gate was explicitly turned on")),
+		mcp.WithReadOnlyHintAnnotation(false),
+		mcp.WithDestructiveHintAnnotation(true),
+		mcp.WithIdempotentHintAnnotation(false),
+		mcp.WithOpenWorldHintAnnotation(true),
 		mcp.WithOutputSchema[CommandOutput](),
 	)
 
 	s.AddTool(tool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		start := time.Now()
-		ip, country := resolveHeaderIP(request.Header)
-		leaseToken := request.GetString("lease_token", "")
-
-		// 1. Gate & Lease Access Check
-		if allowed, gateMsg := gateMgr.ValidateLease(leaseToken); !allowed {
-			gateMgr.AddAudit(gate.AuditEntry{
-				Timestamp:  time.Now(),
-				ClientIP:   ip,
-				Country:    country,
-				ToolName:   "execute_command",
-				DurationMs: 0,
-				Status:     "LOCKED",
-				Message:    gateMsg,
-			})
-			return mcp.NewToolResultError(gateMsg), nil
-		}
 
 		command, err := request.RequireString("command")
 		if err != nil || command == "" {
@@ -63,18 +50,8 @@ func RegisterCommandTool(s *server.MCPServer, workspaceRoot string, defaultTimeo
 		}
 
 		workDirStr := request.GetString("work_dir", "")
-
 		execDir, err := security.SafePath(workspaceRoot, workDirStr)
 		if err != nil {
-			gateMgr.AddAudit(gate.AuditEntry{
-				Timestamp:  time.Now(),
-				ClientIP:   ip,
-				Country:    country,
-				ToolName:   "execute_command",
-				DurationMs: time.Since(start).Milliseconds(),
-				Status:     "ERROR",
-				Message:    "Path traversal denied",
-			})
 			return mcp.NewToolResultError(fmt.Sprintf("security violation for work_dir: %v", err)), nil
 		}
 
@@ -89,6 +66,11 @@ func RegisterCommandTool(s *server.MCPServer, workspaceRoot string, defaultTimeo
 			timeout = 0 // any negative value (e.g. -1) indicates unlimited execution
 		}
 
+		shellBin, shellArgs, err := resolveCommandInvocation(request.GetString("shell", ""), command)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+
 		var execCtx context.Context
 		var cancel context.CancelFunc
 		if timeout > 0 {
@@ -98,10 +80,8 @@ func RegisterCommandTool(s *server.MCPServer, workspaceRoot string, defaultTimeo
 			execCtx = ctx
 		}
 
-		shellBin, shellArg := resolveShell()
-		cmd := exec.CommandContext(execCtx, shellBin, shellArg, command)
+		cmd := exec.CommandContext(execCtx, shellBin, shellArgs...)
 		configureCommandCancellation(cmd)
-
 		cmd.Dir = execDir
 
 		stdoutBuf := newCappedBuffer(MaxOutputBytes)
@@ -134,31 +114,63 @@ func RegisterCommandTool(s *server.MCPServer, workspaceRoot string, defaultTimeo
 			StdoutTruncated: stdoutBuf.Truncated(),
 			StderrTruncated: stderrBuf.Truncated(),
 		}
-		status, auditMessage := "SUCCESS", "Command executed"
 		if cmdErr != nil {
 			result.ExitCode = -1
 			if cmd.ProcessState != nil {
 				result.ExitCode = cmd.ProcessState.ExitCode()
 			}
-			status = "ERROR"
-			auditMessage = fmt.Sprintf("Exited with error: %v", cmdErr)
 			output = fmt.Sprintf("Command exited with status error: %v\n%s", cmdErr, output)
 		}
 		if result.TimedOut {
 			result.Success = false
-			status, auditMessage = "ERROR", "Command timed out"
 			output = fmt.Sprintf("command timed out after %v\nPartial Output:\n%s", timeout, output)
 		}
-		gateMgr.AddAudit(gate.AuditEntry{
-			Timestamp: time.Now(), ClientIP: ip, Country: country,
-			ToolName: "execute_command", DurationMs: duration,
-			Status: status, Message: auditMessage,
-		})
+
 		response := mcp.NewToolResultStructured(result, output)
-		// Timeout/cancellation remain tool errors with structured partial output.
 		response.IsError = result.TimedOut || execCtx.Err() == context.Canceled
 		return response, nil
 	})
+}
+
+func resolveCommandInvocation(requestedShell, command string) (string, []string, error) {
+	req := strings.ToLower(strings.TrimSpace(requestedShell))
+	if req == "" {
+		shellBin, shellArg := resolveShell()
+		if runtime.GOOS == "windows" && strings.EqualFold(filepath.Base(shellBin), "cmd.exe") {
+			return shellBin, []string{"/d", shellArg, command}, nil
+		}
+		return shellBin, []string{shellArg, command}, nil
+	}
+
+	if runtime.GOOS == "windows" {
+		switch req {
+		case "cmd", "cmd.exe":
+			return "cmd.exe", []string{"/d", "/c", command}, nil
+		case "powershell", "powershell.exe", "pwsh":
+			return "powershell.exe", []string{"-NoProfile", "-NonInteractive", "-Command", command}, nil
+		default:
+			return "", nil, fmt.Errorf("unsupported shell %q on windows (allowed: cmd, powershell)", requestedShell)
+		}
+	}
+
+	switch req {
+	case "sh":
+		for _, cand := range []string{"/data/data/com.termux/files/usr/bin/sh", "/bin/sh", "/usr/bin/sh", "/system/bin/sh"} {
+			if _, err := os.Stat(cand); err == nil {
+				return cand, []string{"-c", command}, nil
+			}
+		}
+		return "sh", []string{"-c", command}, nil
+	case "bash":
+		for _, cand := range []string{"/data/data/com.termux/files/usr/bin/bash", "/bin/bash", "/usr/bin/bash"} {
+			if _, err := os.Stat(cand); err == nil {
+				return cand, []string{"-c", command}, nil
+			}
+		}
+		return "bash", []string{"-c", command}, nil
+	default:
+		return "", nil, fmt.Errorf("unsupported shell %q on %s (allowed: sh, bash)", requestedShell, runtime.GOOS)
+	}
 }
 
 type cappedBuffer struct {
@@ -171,9 +183,6 @@ func newCappedBuffer(limit int) *cappedBuffer {
 	return &cappedBuffer{limit: limit}
 }
 
-// Write implements io.Writer while retaining at most limit bytes. It reports
-// the full input length as consumed so child processes never block because the
-// capture buffer reached its memory ceiling.
 func (b *cappedBuffer) Write(p []byte) (int, error) {
 	originalLen := len(p)
 	if b.limit <= 0 {
@@ -206,22 +215,18 @@ func (b *cappedBuffer) Truncated() bool {
 }
 
 // resolveShell returns the shell executable and argument flag appropriate for the host platform.
-// It prioritizes absolute paths to prevent Go's os/exec from invoking LookPath, which on modern Go
-// uses faccessat2 — a system call blocked by seccomp on certain Android kernels (e.g. OnePlus 9R)
-// leading to SIGSYS (bad system call) crashes.
+// It prioritizes absolute paths on Unix/Android to avoid LookPath issues under Termux seccomp.
 func resolveShell() (string, string) {
 	if runtime.GOOS == "windows" {
 		return "cmd.exe", "/c"
 	}
 
-	// 1. Check $SHELL environment variable if it points to an existing absolute path
 	if envShell := os.Getenv("SHELL"); strings.HasPrefix(envShell, "/") {
 		if _, err := os.Stat(envShell); err == nil {
 			return envShell, "-c"
 		}
 	}
 
-	// 2. Check Android Termux $PREFIX if present
 	if termuxPrefix := os.Getenv("PREFIX"); termuxPrefix != "" {
 		for _, sub := range []string{"bin/bash", "bin/sh"} {
 			p := filepath.Join(termuxPrefix, sub)
@@ -231,7 +236,6 @@ func resolveShell() (string, string) {
 		}
 	}
 
-	// 3. Known absolute paths across Termux, Android OS, and standard Linux/macOS
 	candidates := []string{
 		"/data/data/com.termux/files/usr/bin/bash",
 		"/data/data/com.termux/files/usr/bin/sh",
@@ -248,6 +252,5 @@ func resolveShell() (string, string) {
 		}
 	}
 
-	// 4. Fallback (if no absolute path exists)
 	return "sh", "-c"
 }

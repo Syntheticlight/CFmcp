@@ -8,14 +8,13 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
-	"github.com/Syntheticlight/2cfa-mcp/internal/server"
-	"github.com/Syntheticlight/2cfa-mcp/internal/updater"
+	"github.com/Syntheticlight/CFmcp/internal/server"
+	"github.com/Syntheticlight/CFmcp/internal/updater"
 )
 
 func init() {
@@ -31,37 +30,40 @@ func init() {
 
 func main() {
 	// Auto-load .env if present and set env vars not yet configured in OS
-	envPath := loadDotEnv(".env", "../.env")
+	loadDotEnv(".env", "../.env")
 
-	// Parse non-secret CLI flags. Secrets are intentionally accepted only
-	// through the process environment/.env so they never appear in argv.
+	// Parse non-secret CLI flags. AUTH_TOKEN is intentionally accepted only
+	// through the process environment/.env so it never appears in argv.
+	hostFlag := flag.String("host", getEnvStr("HOST", ""), "Server bind address (e.g. 127.0.0.1; empty binds all interfaces)")
 	portFlag := flag.Int("port", getEnvInt("PORT", 2232), "Server listening port")
+	nameFlag := flag.String("name", getEnvStr("SERVER_NAME", "CFmcp"), "MCP server display name reported during initialize and system_status")
 	workspaceFlag := flag.String("workspace", getEnvStr("WORKSPACE_PATH", "."), "Allowed workspace directory")
 	timeoutFlag := flag.Int("timeout", getEnvInt("EXEC_TIMEOUT", 120), "Default execution timeout in seconds")
-	enable2FAFlag := flag.Bool("2fa", getEnvBool("ENABLE_2FA_GATE", false), "Enable 2FA Gate physical protection (false by default)")
 
 	flag.Parse()
 
 	authToken := os.Getenv("AUTH_TOKEN")
-	totpSecret := getEnvStr("TOTP_SECRET", "")
-
-	if err := validateSecurityConfig(authToken, *enable2FAFlag, totpSecret); err != nil {
+	if err := validateSecurityConfig(authToken); err != nil {
 		log.Fatalf("[FATAL] %v", err)
 	}
 
+	serverName := strings.TrimSpace(*nameFlag)
+	if serverName == "" {
+		serverName = "CFmcp"
+	}
+
 	cfg := server.ServerConfig{
+		Host:          strings.TrimSpace(*hostFlag),
 		Port:          *portFlag,
+		ServerName:    serverName,
 		AuthToken:     authToken,
 		WorkspacePath: *workspaceFlag,
 		ExecTimeout:   time.Duration(*timeoutFlag) * time.Second,
-		Enable2FAGate: *enable2FAFlag,
-		TOTPSecret:    totpSecret,
-		EnvPath:       envPath,
 	}
 
 	srv, err := server.NewServer(cfg)
 	if err != nil {
-		log.Fatalf("[FATAL] Failed to initialize 2cfa-mcp Server: %v", err)
+		log.Fatalf("[FATAL] Failed to initialize CFmcp Server: %v", err)
 	}
 
 	// Channel for signal handling
@@ -74,26 +76,31 @@ func main() {
 		serverErrors <- srv.Start()
 	}()
 
-	// Non-blocking auto-check for updates from GitHub Releases
-	updater.StartBackgroundChecker()
+	// Cancellable non-blocking auto-check for updates from GitHub Releases
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	defer bgCancel()
+	updater.StartBackgroundChecker(bgCtx)
+
+	listenDisplay := fmt.Sprintf("%s:%d", cfg.Host, cfg.Port)
+	healthHost := cfg.Host
+	if healthHost == "" || healthHost == "0.0.0.0" || healthHost == "::" {
+		healthHost = "127.0.0.1"
+	}
 
 	fmt.Println("==========================================================================")
-	fmt.Println("                  2cfa-mcp - Go Remote MCP Server                           ")
+	fmt.Println("                 CFmcp - Go Remote MCP Server                             ")
 	fmt.Println("==========================================================================")
+	fmt.Printf(" Server Name:     %s\n", serverName)
 	fmt.Printf(" Version:         %s\n", updater.CurrentVersion)
-	fmt.Printf(" Listening Port:  :%d\n", cfg.Port)
+	fmt.Printf(" Listen Address:  %s\n", listenDisplay)
 	fmt.Printf(" Workspace Path:  %s\n", cfg.WorkspacePath)
-	fmt.Printf(" Health Endpoint: http://localhost:%d/health\n", cfg.Port)
-	if cfg.Enable2FAGate {
-		fmt.Println(" 2FA Protection:  ENABLED (Unlock via in-chat 'unlock_gate' or /gate)")
-	} else {
-		fmt.Println(" 2FA Protection:  DISABLED (Default Token-only Direct Connection)")
-	}
-	fmt.Println(" Zero-Leakage:    Enabled (Strict secret masking in logs & /health)")
+	fmt.Printf(" Health Endpoint: http://%s:%d/health\n", healthHost, cfg.Port)
+	fmt.Println(" Auth Mode:       Token Auth (Zero-Leakage)")
 	fmt.Println("==========================================================================")
 
 	select {
 	case err := <-serverErrors:
+		bgCancel()
 		if err != nil && err != http.ErrServerClosed {
 			log.Fatalf("[FATAL] HTTP server failed: %v", err)
 		}
@@ -101,6 +108,7 @@ func main() {
 	case <-stopChan:
 	}
 	log.Println("[INFO] Interrupt signal received, initiating graceful shutdown...")
+	bgCancel()
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -108,16 +116,13 @@ func main() {
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Printf("[ERROR] Shutdown error: %v", err)
 	} else {
-		log.Println("[INFO] 2cfa-mcp Server stopped cleanly.")
+		log.Println("[INFO] CFmcp Server stopped cleanly.")
 	}
 }
 
-func validateSecurityConfig(authToken string, enable2FA bool, totpSecret string) error {
-	if authToken == "" {
+func validateSecurityConfig(authToken string) error {
+	if strings.TrimSpace(authToken) == "" {
 		return fmt.Errorf("AUTH_TOKEN must be set via environment or .env")
-	}
-	if enable2FA && strings.TrimSpace(totpSecret) == "" {
-		return fmt.Errorf("ENABLE_2FA_GATE=true requires TOTP_SECRET; disable 2FA or configure a valid TOTP secret before startup")
 	}
 	return nil
 }
@@ -138,14 +143,6 @@ func getEnvInt(key string, defaultVal int) int {
 	return defaultVal
 }
 
-func getEnvBool(key string, defaultVal bool) bool {
-	if val := os.Getenv(key); val != "" {
-		v := strings.ToLower(val)
-		return v == "true" || v == "1" || v == "yes" || v == "on"
-	}
-	return defaultVal
-}
-
 func loadDotEnv(paths ...string) string {
 	for _, p := range paths {
 		if data, err := os.ReadFile(p); err == nil {
@@ -153,8 +150,11 @@ func loadDotEnv(paths ...string) string {
 			// systems this removes group/other access from an existing .env.
 			_ = os.Chmod(p, 0600)
 
-			lines := strings.Split(string(data), "\n")
-			for _, line := range lines {
+			content := strings.TrimPrefix(string(data), "\xef\xbb\xbf")
+			content = strings.ReplaceAll(content, "\r\n", "\n")
+			content = strings.ReplaceAll(content, "\r", "\n")
+
+			for _, line := range strings.Split(content, "\n") {
 				line = strings.TrimSpace(line)
 				if line == "" || strings.HasPrefix(line, "#") || !strings.Contains(line, "=") {
 					continue
@@ -163,23 +163,13 @@ func loadDotEnv(paths ...string) string {
 				k := strings.TrimSpace(parts[0])
 				v := strings.TrimSpace(parts[1])
 				v = strings.Trim(v, "\"'")
-				// Explicit process environment wins over .env. This makes
-				// systemd/Docker/Termux wrappers predictable and matches the
-				// documented precedence.
+				// Explicit process environment wins over .env.
 				if _, exists := os.LookupEnv(k); !exists {
 					_ = os.Setenv(k, v)
 				}
 			}
-			abs, err := filepath.Abs(p)
-			if err == nil {
-				return abs
-			}
 			return p
 		}
-	}
-	abs, err := filepath.Abs(".env")
-	if err == nil {
-		return abs
 	}
 	return ".env"
 }

@@ -5,40 +5,42 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
-	"github.com/Syntheticlight/2cfa-mcp/internal/auth"
-	"github.com/Syntheticlight/2cfa-mcp/internal/gate"
-	"github.com/Syntheticlight/2cfa-mcp/internal/tools"
+	"github.com/Syntheticlight/CFmcp/internal/auth"
+	"github.com/Syntheticlight/CFmcp/internal/tools"
+	"github.com/Syntheticlight/CFmcp/internal/updater"
 	"github.com/mark3labs/mcp-go/server"
 )
 
-// ServerConfig defines the server configuration parameters.
-const MaxRequestBodyBytes int64 = 16 * 1024 * 1024 // 16 MiB hard cap for MCP POST bodies
+// MaxRequestBodyBytes defines the hard cap for MCP POST request bodies.
+const MaxRequestBodyBytes int64 = 16 * 1024 * 1024 // 16 MiB
 
+// ServerConfig defines the server configuration parameters.
 type ServerConfig struct {
+	Host          string
 	Port          int
+	ServerName    string
 	AuthToken     string
 	WorkspacePath string
 	ExecTimeout   time.Duration
-	Enable2FAGate bool
-	TOTPSecret    string
-	EnvPath       string
 }
 
 // Server holds the HTTP server and MCP server components.
 type Server struct {
-	config    ServerConfig
-	mcpServer *server.MCPServer
-	sseServer *server.SSEServer
-	gateMgr   *gate.Manager
-	httpSrv   *http.Server
+	config     ServerConfig
+	serverName string
+	mcpServer  *server.MCPServer
+	sseServer  *server.SSEServer
+	httpSrv    *http.Server
 }
 
-// NewServer creates and initializes the 2cfa-mcp Server.
+// NewServer creates and initializes the CFmcp Server.
 func NewServer(cfg ServerConfig) (*Server, error) {
 	if cfg.WorkspacePath == "" {
 		return nil, fmt.Errorf("workspace path cannot be empty")
@@ -48,24 +50,25 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		log.Printf("[WARN] Failed to ensure workspace directory %s exists: %v", cfg.WorkspacePath, err)
 	}
 
+	serverName := strings.TrimSpace(cfg.ServerName)
+	if serverName == "" {
+		serverName = "CFmcp"
+	}
+	version := strings.TrimPrefix(updater.CurrentVersion, "v")
+
 	mcpSrv := server.NewMCPServer(
-		"2cfa-mcp", "1.0.12",
-		server.WithDescription("High-security, low-memory remote MCP Server for edge devices"),
+		serverName,
+		version,
+		server.WithDescription("Lightweight, high-security remote MCP server for Cloudflare Tunnel and edge devices"),
+		server.WithToolCapabilities(true),
+		server.WithRecovery(),
 		server.WithOutputSchemaValidation(),
 	)
 
-	// Initialize 2FA Gate Manager
-	gateMgr := gate.NewManager(gate.Config{
-		Enabled:    cfg.Enable2FAGate,
-		TOTPSecret: cfg.TOTPSecret,
-		EnvPath:    cfg.EnvPath,
-	})
-
-	// Register tools with gate protection and audit tracking
-	tools.RegisterGateTools(mcpSrv, gateMgr)
-	tools.RegisterCommandTool(mcpSrv, cfg.WorkspacePath, cfg.ExecTimeout, gateMgr)
-	tools.RegisterFileTools(mcpSrv, cfg.WorkspacePath, gateMgr)
-	tools.RegisterSysInfoTool(mcpSrv, gateMgr)
+	// Register the 7 core tools (plain token authentication, no 2FA gate)
+	tools.RegisterCommandTool(mcpSrv, cfg.WorkspacePath, cfg.ExecTimeout)
+	tools.RegisterFileTools(mcpSrv, cfg.WorkspacePath)
+	tools.RegisterSysInfoTool(mcpSrv, serverName)
 
 	// Create SSE Server with dynamic base path and query preservation
 	sseSrv := server.NewSSEServer(
@@ -89,10 +92,11 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		}),
 	)
 
-	// Create Streamable HTTP Server
+	// Create Streamable HTTP Server with 30s heartbeat to keep CF Tunnel streams alive
 	streamableSrv := server.NewStreamableHTTPServer(
 		mcpSrv,
 		server.WithDisableLocalhostProtection(true),
+		server.WithHeartbeatInterval(30*time.Second),
 		server.WithStreamableHTTPCORS(
 			server.WithCORSAllowedOrigins("*"),
 			server.WithCORSAllowedMethods("GET", "POST", "OPTIONS", "DELETE", "HEAD"),
@@ -107,16 +111,17 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	mux.HandleFunc("/health", healthCheckHandler)
 	mux.HandleFunc("/healthz", healthCheckHandler)
 
-	// Embedded 2FA Gate Web Dashboard & API
-	gateHandler := gate.NewHandler(gateMgr, cfg.AuthToken)
-	mux.Handle("/gate", gateHandler)
-	mux.Handle("/gate/", gateHandler)
-
 	// MCP endpoints handler wrapper
 	mcpHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		clientIP, country := gate.ResolveClientIP(r)
+		clientIP, country := auth.ResolveClientIP(r)
 		sanitizedURI := auth.SanitizeURL(r.URL.RequestURI(), cfg.AuthToken)
 		log.Printf("[REQ] %s %s from %s [%s]", r.Method, sanitizedURI, clientIP, country)
+
+		// Fast-path authenticated HEAD probes (used by clients like Gemini)
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 
 		cleanPath := strings.TrimRight(r.URL.Path, "/")
 		if strings.HasPrefix(cleanPath, "/mcp/") {
@@ -126,7 +131,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 
 		// Direct routing for SSE stream:
 		// Handles: /sse, /sse/, /mcp/<TOKEN>/sse, /mcp/<TOKEN>/sse/
-		// Or any GET request requesting text/event-stream (e.g. ChatGPT connecting directly to /mcp/<TOKEN>)
+		// Or any GET request requesting text/event-stream without a Streamable HTTP session ID
 		if cleanPath == "/sse" ||
 			(r.Method == http.MethodGet && strings.Contains(r.Header.Get("Accept"), "text/event-stream") && r.Header.Get("Mcp-Session-Id") == "" && (cleanPath == "" || cleanPath == "/" || cleanPath == "/mcp")) {
 			sseSrv.SSEHandler().ServeHTTP(w, r)
@@ -160,14 +165,14 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	mux.Handle("/", mcpHandler)
 
 	// Wrap the entire application with authentication first, then a global
-	// request-body cap. Unauthorized callers are rejected without reading their
-	// bodies; authenticated MCP and /gate POSTs are all bounded.
+	// request-body cap. Unauthorized callers are rejected without reading bodies.
 	authMW := auth.NewMiddleware(cfg.AuthToken)
 	limitedHandler := limitRequestBody(mux)
 	authenticatedHandler := authMW.Authenticate(limitedHandler)
 
+	listenAddr := net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port))
 	srv := &http.Server{
-		Addr:              fmt.Sprintf(":%d", cfg.Port),
+		Addr:              listenAddr,
 		Handler:           authenticatedHandler,
 		ReadHeaderTimeout: 15 * time.Second,
 		ReadTimeout:       300 * time.Second,
@@ -178,11 +183,11 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 
 	return &Server{
-		config:    cfg,
-		mcpServer: mcpSrv,
-		sseServer: sseSrv,
-		gateMgr:   gateMgr,
-		httpSrv:   srv,
+		config:     cfg,
+		serverName: serverName,
+		mcpServer:  mcpSrv,
+		sseServer:  sseSrv,
+		httpSrv:    srv,
 	}, nil
 }
 
@@ -210,28 +215,21 @@ func healthCheckHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 
-	resp := HealthResponse{
+	_ = json.NewEncoder(w).Encode(HealthResponse{
 		Status: "ok",
-	}
-
-	_ = json.NewEncoder(w).Encode(resp)
+	})
 }
 
 // Start launches the HTTP server.
 func (s *Server) Start() error {
-	log.Printf("Starting 2cfa-mcp Server on port %d...", s.config.Port)
+	log.Printf("Starting %s (%s) on %s...", s.serverName, updater.CurrentVersion, s.httpSrv.Addr)
 	log.Printf("Workspace root: %s", s.config.WorkspacePath)
-	if s.config.Enable2FAGate {
-		log.Printf("2FA Gate: ENABLED (Google Authenticator required. Unlock via in-chat 'unlock_gate')")
-	} else {
-		log.Printf("2FA Gate: DISABLED (Default Token-only direct connection)")
-	}
-
+	log.Printf("Auth mode: Token Auth (Zero-Leakage)")
 	return s.httpSrv.ListenAndServe()
 }
 
 // Shutdown gracefully stops the server.
 func (s *Server) Shutdown(ctx context.Context) error {
-	log.Println("Shutting down 2cfa-mcp Server gracefully...")
+	log.Printf("Shutting down %s gracefully...", s.serverName)
 	return s.httpSrv.Shutdown(ctx)
 }

@@ -43,7 +43,6 @@ func TestHealthCheckZeroLeakage(t *testing.T) {
 		t.Errorf("expected status 'ok', got %q", resp.Status)
 	}
 
-	// Verify zero-leak policy: Body must not contain secret tokens or workspace paths
 	bodyStr := rec.Body.String()
 	if strings.Contains(bodyStr, "secret-token-xyz-999") {
 		t.Errorf("SECURITY LEAK DETECTED: health response leaks AuthToken")
@@ -73,6 +72,65 @@ func TestStreamableRoutingIgnoresCredentialText(t *testing.T) {
 	}
 }
 
+func TestCustomServerNameAndHostBinding(t *testing.T) {
+	srv, err := NewServer(ServerConfig{
+		Host:          "127.0.0.1",
+		Port:          2232,
+		ServerName:    "CFmcp-TY",
+		AuthToken:     "node-token",
+		WorkspacePath: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if srv.httpSrv.Addr != "127.0.0.1:2232" {
+		t.Fatalf("expected bind addr 127.0.0.1:2232, got %q", srv.httpSrv.Addr)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/mcp/node-token",
+		strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	rec := httptest.NewRecorder()
+	srv.httpSrv.Handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"name":"CFmcp-TY"`) {
+		t.Fatalf("expected custom ServerName CFmcp-TY in initialize response, got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHeadProbeAuth(t *testing.T) {
+	srv, err := NewServer(ServerConfig{AuthToken: "head-token", WorkspacePath: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reqUnauth := httptest.NewRequest(http.MethodHead, "/mcp/wrong-token", nil)
+	recUnauth := httptest.NewRecorder()
+	srv.httpSrv.Handler.ServeHTTP(recUnauth, reqUnauth)
+	if recUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated HEAD, got %d", recUnauth.Code)
+	}
+
+	reqAuth := httptest.NewRequest(http.MethodHead, "/mcp/head-token", nil)
+	recAuth := httptest.NewRecorder()
+	srv.httpSrv.Handler.ServeHTTP(recAuth, reqAuth)
+	if recAuth.Code != http.StatusOK {
+		t.Fatalf("expected 200 for authenticated HEAD, got %d", recAuth.Code)
+	}
+}
+
+func TestGateEndpointRemoved(t *testing.T) {
+	srv, err := NewServer(ServerConfig{AuthToken: "test-token", WorkspacePath: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/gate", nil)
+	rec := httptest.NewRecorder()
+	srv.httpSrv.Handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected /gate without token to return 401, got %d", rec.Code)
+	}
+}
+
 func TestStreamableGETIsNotRoutedToLegacySSE(t *testing.T) {
 	srv, err := NewServer(ServerConfig{AuthToken: "test-token", WorkspacePath: t.TempDir()})
 	if err != nil {
@@ -87,43 +145,6 @@ func TestStreamableGETIsNotRoutedToLegacySSE(t *testing.T) {
 	srv.httpSrv.Handler.ServeHTTP(rec, req.WithContext(ctx))
 	if strings.Contains(rec.Body.String(), "event: endpoint") || rec.Code != http.StatusOK {
 		t.Fatalf("streamable session routed to legacy SSE: %d %s", rec.Code, rec.Body.String())
-	}
-}
-
-func TestGateDashboardAccess(t *testing.T) {
-	tmpDir := t.TempDir()
-	cfg := ServerConfig{
-		Port:          2232,
-		AuthToken:     "gate-token-12345",
-		WorkspacePath: tmpDir,
-		ExecTimeout:   120 * time.Second,
-		Enable2FAGate: true,
-	}
-
-	srv, err := NewServer(cfg)
-	if err != nil {
-		t.Fatalf("failed to create server: %v", err)
-	}
-
-	// 1. Unauthorized /gate access (missing token)
-	req := httptest.NewRequest(http.MethodGet, "/gate", nil)
-	rec := httptest.NewRecorder()
-	srv.httpSrv.Handler.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusUnauthorized {
-		t.Errorf("expected 401 for /gate without token, got %d", rec.Code)
-	}
-
-	// 2. Authorized /gate access
-	req = httptest.NewRequest(http.MethodGet, "/gate?token=gate-token-12345", nil)
-	rec = httptest.NewRecorder()
-	srv.httpSrv.Handler.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Errorf("expected 200 for /gate with token, got %d", rec.Code)
-	}
-	if !strings.Contains(rec.Body.String(), "2cfa-mcp 2FA Gate") {
-		t.Errorf("expected dashboard HTML response")
 	}
 }
 
@@ -142,7 +163,6 @@ func TestSSERoutingWithPathToken(t *testing.T) {
 		t.Fatalf("failed to create server: %v", err)
 	}
 
-	// Connect to /mcp/<TOKEN>/sse with path token
 	req := httptest.NewRequest(http.MethodGet, "/mcp/"+token+"/sse", nil)
 	ctx, cancel := context.WithTimeout(req.Context(), 100*time.Millisecond)
 	defer cancel()
@@ -151,13 +171,11 @@ func TestSSERoutingWithPathToken(t *testing.T) {
 	rec := httptest.NewRecorder()
 	srv.httpSrv.Handler.ServeHTTP(rec, req)
 
-	// SSE response headers should be text/event-stream
 	if rec.Header().Get("Content-Type") != "text/event-stream" {
 		t.Errorf("expected text/event-stream, got %s", rec.Header().Get("Content-Type"))
 	}
 
 	body := rec.Body.String()
-	// Should contain event: endpoint with dynamic base path /mcp/<TOKEN>/message
 	if !strings.Contains(body, "/mcp/"+token) {
 		t.Errorf("expected SSE endpoint event to contain dynamic base path /mcp/%s, got %s", token, body)
 	}
@@ -178,7 +196,6 @@ func TestCloudflareTunnelReverseProxyHostProtectionDisabled(t *testing.T) {
 		t.Fatalf("failed to create server: %v", err)
 	}
 
-	// Simulate Cloudflare Tunnel request connecting from localhost with external domain Host header
 	req := httptest.NewRequest(http.MethodGet, "/mcp/"+token+"/sse", nil)
 	req.RemoteAddr = "127.0.0.1:45678"
 	req.Host = "mcp.example.com"
@@ -189,7 +206,6 @@ func TestCloudflareTunnelReverseProxyHostProtectionDisabled(t *testing.T) {
 	rec := httptest.NewRecorder()
 	srv.httpSrv.Handler.ServeHTTP(rec, req)
 
-	// Must NOT be blocked with 403 Forbidden ("invalid Host header")
 	if rec.Code == http.StatusForbidden {
 		t.Fatalf("Cloudflare Tunnel request was rejected with 403 Forbidden due to Host header protection: %s", rec.Body.String())
 	}
@@ -213,7 +229,6 @@ func TestSSERoutingTrailingSlashAndDirectAccept(t *testing.T) {
 		t.Fatalf("failed to create server: %v", err)
 	}
 
-	// 1. Trailing slash on SSE: /mcp/<TOKEN>/sse/
 	req := httptest.NewRequest(http.MethodGet, "/mcp/"+token+"/sse/", nil)
 	ctx, cancel := context.WithTimeout(req.Context(), 100*time.Millisecond)
 	defer cancel()
@@ -226,7 +241,6 @@ func TestSSERoutingTrailingSlashAndDirectAccept(t *testing.T) {
 		t.Errorf("expected text/event-stream for trailing slash, got %s", rec.Header().Get("Content-Type"))
 	}
 
-	// 2. Direct path without /sse but with Accept: text/event-stream
 	reqDirect := httptest.NewRequest(http.MethodGet, "/mcp/"+token, nil)
 	reqDirect.Header.Set("Accept", "text/event-stream")
 	ctx2, cancel2 := context.WithTimeout(reqDirect.Context(), 100*time.Millisecond)
@@ -265,34 +279,6 @@ func TestOversizedMCPRequestRejected(t *testing.T) {
 
 	if rec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("expected %d for oversized body, got %d", http.StatusRequestEntityTooLarge, rec.Code)
-	}
-}
-
-func TestOversizedGateRequestRejected(t *testing.T) {
-	tmpDir := t.TempDir()
-	token := "gate-body-limit-token"
-	cfg := ServerConfig{
-		Port:          2232,
-		AuthToken:     token,
-		WorkspacePath: tmpDir,
-		ExecTimeout:   120 * time.Second,
-		Enable2FAGate: true,
-	}
-
-	srv, err := NewServer(cfg)
-	if err != nil {
-		t.Fatalf("failed to create server: %v", err)
-	}
-
-	body := bytes.NewReader(make([]byte, MaxRequestBodyBytes+1))
-	req := httptest.NewRequest(http.MethodPost, "/gate/api/unlock?token="+token, body)
-	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-
-	srv.httpSrv.Handler.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusRequestEntityTooLarge {
-		t.Fatalf("expected %d for oversized gate body, got %d", http.StatusRequestEntityTooLarge, rec.Code)
 	}
 }
 

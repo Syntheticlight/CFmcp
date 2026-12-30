@@ -1,4 +1,4 @@
-# Contributing to 2cfa-mcp
+# Contributing to CFmcp
 
 Thanks for considering a contribution.
 

@@ -14,10 +14,14 @@ type CommandOutput struct {
 
 // ReadFileOutput is the structured result returned by read_file.
 type ReadFileOutput struct {
-	Success bool   `json:"success"`
-	Path    string `json:"path"`
-	Content string `json:"content"`
-	Size    int    `json:"size"`
+	Success    bool   `json:"success"`
+	Path       string `json:"path"`
+	Content    string `json:"content"`
+	Size       int    `json:"size"`
+	TotalLines int    `json:"total_lines,omitempty"`
+	StartLine  int    `json:"start_line,omitempty"`
+	EndLine    int    `json:"end_line,omitempty"`
+	Truncated  bool   `json:"truncated,omitempty"`
 }
 
 // WriteFileOutput is the structured result returned by write_file.
@@ -44,38 +48,10 @@ type ListDirOutput struct {
 	Truncated bool             `json:"truncated"`
 }
 
-// Setup2FAOutput covers all successful setup_2fa lifecycle states.
-type Setup2FAOutput struct {
-	Success    bool   `json:"success"`
-	Action     string `json:"action"`
-	Enabled    bool   `json:"enabled"`
-	Status     string `json:"status"`
-	Message    string `json:"message"`
-	OTPAuthURI string `json:"otp_auth_uri,omitempty"`
-	LeaseToken string `json:"lease_token,omitempty"`
-}
-
-// UnlockGateOutput is the structured result returned by unlock_gate.
-type UnlockGateOutput struct {
-	Success         bool   `json:"success"`
-	Enabled         bool   `json:"enabled"`
-	Status          string `json:"status"`
-	LeaseToken      string `json:"lease_token,omitempty"`
-	DurationMinutes int    `json:"duration_minutes"`
-	HasTimeExpiry   bool   `json:"has_time_expiry"`
-	Message         string `json:"message"`
-}
-
-// LockGateOutput is the structured result returned by lock_gate.
-type LockGateOutput struct {
-	Success bool   `json:"success"`
-	Status  string `json:"status"`
-	Scope   string `json:"scope"`
-	Message string `json:"message"`
-}
-
 // SystemStatusOutput is the structured result returned by system_status/system_info.
 type SystemStatusOutput struct {
+	ServerName      string  `json:"server_name,omitempty"`
+	Hostname        string  `json:"hostname,omitempty"`
 	Version         string  `json:"version"`
 	LatestVersion   string  `json:"latest_version"`
 	UpdateAvailable bool    `json:"update_available"`
@@ -89,9 +65,6 @@ type SystemStatusOutput struct {
 	RuntimeSysMB    float64 `json:"runtime_sys_mb"`
 	HeapAllocatedMB float64 `json:"heap_allocated_mb"`
 	GCCycles        uint32  `json:"gc_cycles"`
-	GateEnabled     bool    `json:"gate_enabled"`
-	GateStatus      string  `json:"gate_status"`
-	ActiveLeases    int     `json:"active_leases"`
 }
 
 // CheckUpdateOutput is the structured result returned by check_update.

@@ -14,7 +14,7 @@ func TestAuthenticate(t *testing.T) {
 
 	handler := mw.Authenticate(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{"status":"success"}`))
+		_, _ = w.Write([]byte(`{"status":"success"}`))
 	}))
 
 	tests := []struct {
@@ -30,8 +30,18 @@ func TestAuthenticate(t *testing.T) {
 			expectedStatus: http.StatusOK,
 		},
 		{
+			name:           "healthz check unauthenticated",
+			path:           "/healthz",
+			expectedStatus: http.StatusOK,
+		},
+		{
 			name:           "no token provided",
 			path:           "/sse",
+			expectedStatus: http.StatusUnauthorized,
+		},
+		{
+			name:           "gate path requires auth after 2FA removal",
+			path:           "/gate",
 			expectedStatus: http.StatusUnauthorized,
 		},
 		{
@@ -56,6 +66,20 @@ func TestAuthenticate(t *testing.T) {
 			expectedStatus: http.StatusOK,
 		},
 		{
+			name:           "valid X-API-Key token",
+			path:           "/mcp",
+			headerKey:      "X-API-Key",
+			headerVal:      secretToken,
+			expectedStatus: http.StatusOK,
+		},
+		{
+			name:           "invalid X-API-Key token",
+			path:           "/mcp",
+			headerKey:      "X-API-Key",
+			headerVal:      "short",
+			expectedStatus: http.StatusUnauthorized,
+		},
+		{
 			name:           "valid query token",
 			path:           "/sse?token=" + secretToken,
 			expectedStatus: http.StatusOK,
@@ -64,16 +88,6 @@ func TestAuthenticate(t *testing.T) {
 			name:           "valid path token",
 			path:           "/mcp/" + secretToken + "/sse",
 			expectedStatus: http.StatusOK,
-		},
-		{
-			name:           "gate lookalike path must not bypass auth",
-			path:           "/gateevil",
-			expectedStatus: http.StatusUnauthorized,
-		},
-		{
-			name:           "gate prefix lookalike must not bypass auth",
-			path:           "/gate123/api/status",
-			expectedStatus: http.StatusUnauthorized,
 		},
 	}
 
@@ -91,6 +105,18 @@ func TestAuthenticate(t *testing.T) {
 				t.Errorf("expected status %d, got %d", tt.expectedStatus, rec.Code)
 			}
 		})
+	}
+}
+
+func TestConstantTimeCompare(t *testing.T) {
+	if !constantTimeCompare("abc", "abc") {
+		t.Fatal("expected matching tokens to compare equal")
+	}
+	if constantTimeCompare("abc", "abcdef") {
+		t.Fatal("expected different-length tokens to compare unequal")
+	}
+	if constantTimeCompare("", "") {
+		t.Fatal("expected empty tokens to be rejected")
 	}
 }
 
@@ -141,6 +167,7 @@ func TestCORSPreflightOptions(t *testing.T) {
 		t.Errorf("missing Access-Control-Allow-Origin header")
 	}
 }
+
 func TestProxyBufferingDisabledHeaders(t *testing.T) {
 	mw := NewMiddleware("test-token")
 	handler := mw.Authenticate(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -164,8 +191,7 @@ func TestCanonicalClientIdentityRejectsSpoofedProxyHeadersFromPublicPeer(t *test
 	mw := NewMiddleware("test-token")
 	var gotIP, gotCountry string
 	handler := mw.Authenticate(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotIP = r.Header.Get(CanonicalClientIPHeader)
-		gotCountry = r.Header.Get(CanonicalClientCountryHeader)
+		gotIP, gotCountry = ResolveClientIP(r)
 		w.WriteHeader(http.StatusOK)
 	}))
 
@@ -194,8 +220,7 @@ func TestCanonicalClientIdentityTrustsLocalReverseProxy(t *testing.T) {
 	mw := NewMiddleware("test-token")
 	var gotIP, gotCountry string
 	handler := mw.Authenticate(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotIP = r.Header.Get(CanonicalClientIPHeader)
-		gotCountry = r.Header.Get(CanonicalClientCountryHeader)
+		gotIP, gotCountry = ResolveClientIP(r)
 		w.WriteHeader(http.StatusOK)
 	}))
 

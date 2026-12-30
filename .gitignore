@@ -2,15 +2,16 @@
 build/
 bin/
 *.exe
+CFmcp
+CFmcp-*
 2cfa-mcp
-2cfa-mcp-linux-arm64
-2cfa-mcp-linux-amd64
+2cfa-mcp-*
 qnmcp
-qnmcp-linux-arm64
-qnmcp-linux-amd64
+qnmcp-*
 
 # Logs
 *.log
+CFmcp.log
 2cfa-mcp.log
 qnmcp.log
 

@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
 	"net"
 	"net/http"
@@ -23,21 +24,20 @@ func NewMiddleware(token string) *Middleware {
 // Authenticate verifies the incoming request for a valid token.
 // Supports:
 // 1. Authorization: Bearer <TOKEN>
-// 2. Query param: ?token=<TOKEN>
-// 3. URL path prefix/segment matching /mcp/<TOKEN>/...
+// 2. X-API-Key: <TOKEN>
+// 3. Query param: ?token=<TOKEN>
+// 4. URL path prefix/segment matching /mcp/<TOKEN>/...
 func (m *Middleware) Authenticate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		setCanonicalClientHeaders(r)
 
-		// Set CORS headers for all requests (essential for browser-based clients like ChatGPT Web)
+		// Set CORS headers for all requests (essential for browser-based clients like ChatGPT Web / Gemini)
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS, PUT, DELETE, HEAD")
 		w.Header().Set("Access-Control-Allow-Headers", "*")
 		w.Header().Set("Access-Control-Expose-Headers", "*")
 
 		// Automatically disable proxy buffering in Nginx, Caddy, Cloudflare, Traefik, etc.
-		// Nginx natively honors "X-Accel-Buffering: no" to disable proxy_buffering automatically
-		// without requiring the user to manually configure "proxy_buffering off" in nginx.conf.
 		w.Header().Set("X-Accel-Buffering", "no")
 		w.Header().Set("Cache-Control", "no-cache, no-transform")
 
@@ -48,8 +48,8 @@ func (m *Middleware) Authenticate(next http.Handler) http.Handler {
 			return
 		}
 
-		// Public endpoints or gate handler bypass authentication
-		if r.URL.Path == "/health" || r.URL.Path == "/healthz" || r.URL.Path == "/gate" || strings.HasPrefix(r.URL.Path, "/gate/") {
+		// Public health check endpoints bypass authentication
+		if r.URL.Path == "/health" || r.URL.Path == "/healthz" {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -57,15 +57,15 @@ func (m *Middleware) Authenticate(next http.Handler) http.Handler {
 		if m.token == "" {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusInternalServerError)
-			w.Write([]byte(`{"error":"server authentication token not configured"}`))
+			_, _ = w.Write([]byte(`{"error":"server authentication token not configured"}`))
 			return
 		}
 
-		clientToken := extractToken(r, m.token)
+		clientToken := extractToken(r)
 		if !constantTimeCompare(clientToken, m.token) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
-			w.Write([]byte(`{"error":"unauthorized"}`))
+			_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
 			return
 		}
 
@@ -74,8 +74,8 @@ func (m *Middleware) Authenticate(next http.Handler) http.Handler {
 }
 
 const (
-	CanonicalClientIPHeader      = "X-2CFA-Client-IP"
-	CanonicalClientCountryHeader = "X-2CFA-Client-Country"
+	CanonicalClientIPHeader      = "X-CFMCP-Client-IP"
+	CanonicalClientCountryHeader = "X-CFMCP-Client-Country"
 )
 
 func remoteHost(remoteAddr string) string {
@@ -112,7 +112,7 @@ func trustedProxyPeer(host string) bool {
 // server-owned canonical headers. Forwarded headers are trusted only when the
 // immediate peer is loopback/private (the normal Cloudflare Tunnel, FRP, Nginx
 // or local reverse-proxy deployment). Direct public clients cannot spoof the
-// IP used for audit logs and per-client TOTP rate limiting.
+// IP used for request logs.
 func setCanonicalClientHeaders(r *http.Request) {
 	peer := remoteHost(r.RemoteAddr)
 	clientIP := peer
@@ -141,20 +141,45 @@ func setCanonicalClientHeaders(r *http.Request) {
 	r.Header.Set(CanonicalClientCountryHeader, country)
 }
 
+// ResolveClientIP returns the canonical client IP and country parsed by the
+// auth middleware, with a safe fallback when called directly in tests.
+func ResolveClientIP(r *http.Request) (string, string) {
+	if r == nil {
+		return "unknown", "LOCAL"
+	}
+	if canonicalIP := strings.TrimSpace(r.Header.Get(CanonicalClientIPHeader)); canonicalIP != "" {
+		country := strings.TrimSpace(r.Header.Get(CanonicalClientCountryHeader))
+		if country == "" {
+			country = "LOCAL"
+		}
+		return canonicalIP, country
+	}
+	peer := remoteHost(r.RemoteAddr)
+	if peer == "" {
+		peer = "unknown"
+	}
+	return peer, "DIRECT"
+}
+
 // extractToken extracts token from Header, Query, or Path.
-func extractToken(r *http.Request, expectedToken string) string {
+func extractToken(r *http.Request) string {
 	// 1. Check Authorization Header: Bearer <TOKEN>
 	authHeader := r.Header.Get("Authorization")
 	if len(authHeader) > 7 && strings.EqualFold(authHeader[:7], "bearer ") {
 		return strings.TrimSpace(authHeader[7:])
 	}
 
-	// 2. Check Query parameter ?token=<TOKEN>
-	if qToken := r.URL.Query().Get("token"); qToken != "" {
+	// 2. Check X-API-Key Header
+	if apiKey := strings.TrimSpace(r.Header.Get("X-API-Key")); apiKey != "" {
+		return apiKey
+	}
+
+	// 3. Check Query parameter ?token=<TOKEN>
+	if qToken := strings.TrimSpace(r.URL.Query().Get("token")); qToken != "" {
 		return qToken
 	}
 
-	// 3. Check URL path prefix: e.g., /mcp/<TOKEN>/sse or /mcp/<TOKEN>/messages
+	// 4. Check URL path prefix: e.g., /mcp/<TOKEN>/sse or /mcp/<TOKEN>/messages
 	path := r.URL.Path
 	if strings.HasPrefix(path, "/mcp/") {
 		parts := strings.Split(strings.TrimPrefix(path, "/mcp/"), "/")
@@ -166,12 +191,15 @@ func extractToken(r *http.Request, expectedToken string) string {
 	return ""
 }
 
-// constantTimeCompare performs constant-time comparison of two token strings.
+// constantTimeCompare hashes both tokens with SHA-256 before performing a
+// constant-time comparison so neither token bytes nor token length leak.
 func constantTimeCompare(a, b string) bool {
 	if len(a) == 0 || len(b) == 0 {
 		return false
 	}
-	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+	ha := sha256.Sum256([]byte(a))
+	hb := sha256.Sum256([]byte(b))
+	return subtle.ConstantTimeCompare(ha[:], hb[:]) == 1
 }
 
 // SanitizeURL structurally removes credentials from request URIs before
@@ -180,8 +208,6 @@ func constantTimeCompare(a, b string) bool {
 func SanitizeURL(rawURI string, token string) string {
 	u, err := url.ParseRequestURI(rawURI)
 	if err != nil {
-		// Best-effort fallback for malformed URIs. Normal net/http requests
-		// should not reach this path, but never knowingly log a token.
 		safe := rawURI
 		for _, candidate := range []string{token, url.PathEscape(token), url.QueryEscape(token)} {
 			if candidate != "" {

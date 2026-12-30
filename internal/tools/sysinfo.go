@@ -3,40 +3,46 @@ package tools
 import (
 	"context"
 	"fmt"
+	"os"
 	"runtime"
 	"strings"
 	"time"
 
-	"github.com/Syntheticlight/2cfa-mcp/internal/gate"
-	"github.com/Syntheticlight/2cfa-mcp/internal/updater"
+	"github.com/Syntheticlight/CFmcp/internal/updater"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 )
 
 var startTime = time.Now()
 
-// RegisterSysInfoTool registers system_status, system_info, and check_update tools to MCP server.
-// System info and update checks are harmless read-only telemetry and NEVER require 2FA or lease_token.
-func RegisterSysInfoTool(s *server.MCPServer, gateMgr *gate.Manager) {
-	statusHandler := func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		start := time.Now()
-		ip, country := resolveHeaderIP(request.Header)
+// RegisterSysInfoTool registers system_status, system_info, and check_update tools.
+func RegisterSysInfoTool(s *server.MCPServer, serverName ...string) {
+	resolvedName := "CFmcp"
+	if len(serverName) > 0 && strings.TrimSpace(serverName[0]) != "" {
+		resolvedName = strings.TrimSpace(serverName[0])
+	}
 
+	statusHandler := func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		var m runtime.MemStats
 		runtime.ReadMemStats(&m)
 
 		uptime := time.Since(startTime).Truncate(time.Second)
-		gateState := gateMgr.GetState()
 		upInfo := updater.GetInfo()
+		hostname, _ := os.Hostname()
 
 		var sb strings.Builder
-		sb.WriteString("=== Version & Update Information ===\n")
+		sb.WriteString("=== Server & Version Information ===\n")
+		sb.WriteString(fmt.Sprintf("Server Name:       %s\n", resolvedName))
+		if hostname != "" {
+			sb.WriteString(fmt.Sprintf("Hostname:          %s\n", hostname))
+		}
 		sb.WriteString(fmt.Sprintf("Server Version:    %s\n", updater.CurrentVersion))
+		sb.WriteString("Auth Mode:         Token Auth (plain MCP, no 2FA)\n")
 		if upInfo.HasUpdate {
-			sb.WriteString(fmt.Sprintf("Update Available:  YES (🚀 %s)\n", upInfo.LatestVersion))
+			sb.WriteString(fmt.Sprintf("Update Available:  YES (%s)\n", upInfo.LatestVersion))
 			sb.WriteString(fmt.Sprintf("Release URL:       %s\n\n", upInfo.ReleaseURL))
 		} else {
-			sb.WriteString("Update Available:  Up to date (✅)\n\n")
+			sb.WriteString("Update Available:  Up to date\n\n")
 		}
 
 		sb.WriteString("=== System & Runtime Information ===\n")
@@ -49,19 +55,11 @@ func RegisterSysInfoTool(s *server.MCPServer, gateMgr *gate.Manager) {
 		sb.WriteString(fmt.Sprintf("Allocated RAM:     %.2f MB\n", float64(m.Alloc)/1024/1024))
 		sb.WriteString(fmt.Sprintf("Go Runtime Sys:    %.2f MB\n", float64(m.Sys)/1024/1024))
 		sb.WriteString(fmt.Sprintf("Heap Allocated:    %.2f MB\n", float64(m.HeapAlloc)/1024/1024))
-		sb.WriteString(fmt.Sprintf("GC Cycles:         %d\n\n", m.NumGC))
-
-		sb.WriteString("=== 2FA Security Gate ===\n")
-		if !gateState.Enabled {
-			sb.WriteString("Status:            DISABLED (Default Token-only Direct Connect - 100% Unrestricted)\n")
-		} else if gateState.Status == "UNLOCKED" {
-			sb.WriteString("Status:            OPEN & ACTIVE\n")
-			sb.WriteString(fmt.Sprintf("Active Leases:     %d\n", gateState.ActiveLeasesCount))
-		} else {
-			sb.WriteString("Status:            LOCKED (Call unlock_gate with Google Authenticator code)\n")
-		}
+		sb.WriteString(fmt.Sprintf("GC Cycles:         %d\n", m.NumGC))
 
 		result := SystemStatusOutput{
+			ServerName:      resolvedName,
+			Hostname:        hostname,
 			Version:         updater.CurrentVersion,
 			LatestVersion:   upInfo.LatestVersion,
 			UpdateAvailable: upInfo.HasUpdate,
@@ -75,40 +73,38 @@ func RegisterSysInfoTool(s *server.MCPServer, gateMgr *gate.Manager) {
 			RuntimeSysMB:    float64(m.Sys) / 1024 / 1024,
 			HeapAllocatedMB: float64(m.HeapAlloc) / 1024 / 1024,
 			GCCycles:        m.NumGC,
-			GateEnabled:     gateState.Enabled,
-			GateStatus:      gateState.Status,
-			ActiveLeases:    gateState.ActiveLeasesCount,
 		}
-
-		gateMgr.AddAudit(gate.AuditEntry{
-			Timestamp:  time.Now(),
-			ClientIP:   ip,
-			Country:    country,
-			ToolName:   "system_status",
-			DurationMs: time.Since(start).Milliseconds(),
-			Status:     "SUCCESS",
-			Message:    "Retrieved system and gate status",
-		})
 
 		return mcp.NewToolResultStructured(result, sb.String()), nil
 	}
 
 	toolStatus := mcp.NewTool("system_status",
-		mcp.WithDescription("Get OS/architecture, logical CPU count, Go process memory/runtime metrics, 2FA gate status, and version update information. Harmless read-only tool."),
+		mcp.WithDescription("Get server name, hostname, OS/architecture, logical CPU count, Go process memory/runtime metrics, and version update information. Read-only tool."),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
+		mcp.WithIdempotentHintAnnotation(true),
+		mcp.WithOpenWorldHintAnnotation(false),
 		mcp.WithOutputSchema[SystemStatusOutput](),
 	)
 	s.AddTool(toolStatus, statusHandler)
 
 	toolInfo := mcp.NewTool("system_info",
 		mcp.WithDescription("Alias for system_status"),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
+		mcp.WithIdempotentHintAnnotation(true),
+		mcp.WithOpenWorldHintAnnotation(false),
 		mcp.WithOutputSchema[SystemStatusOutput](),
 	)
 	s.AddTool(toolInfo, statusHandler)
 
-	// check_update tool: allows on-demand update checks directly via chat
 	checkUpdateTool := mcp.NewTool("check_update",
-		mcp.WithDescription("Check GitHub for the latest 2cfa-mcp release and compare with current version. Harmless read-only tool."),
+		mcp.WithDescription("Check GitHub for the latest CFmcp release and compare with current version. Read-only tool."),
 		mcp.WithBoolean("force", mcp.Description("Optional. Set true to bypass cache and check GitHub API immediately")),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
+		mcp.WithIdempotentHintAnnotation(true),
+		mcp.WithOpenWorldHintAnnotation(true),
 		mcp.WithOutputSchema[CheckUpdateOutput](),
 	)
 	s.AddTool(checkUpdateTool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -119,10 +115,10 @@ func RegisterSysInfoTool(s *server.MCPServer, gateMgr *gate.Manager) {
 		sb.WriteString(fmt.Sprintf("Current Version: %s\n", info.CurrentVersion))
 		sb.WriteString(fmt.Sprintf("Latest Release:  %s\n", info.LatestVersion))
 		if info.HasUpdate {
-			sb.WriteString(fmt.Sprintf("Status: 🚀 New version available!\nRelease URL: %s\n", info.ReleaseURL))
+			sb.WriteString(fmt.Sprintf("Status: New CFmcp version available!\nRelease URL: %s\n", info.ReleaseURL))
 			sb.WriteString("To update on Linux/Termux, run: ./scripts/daemon.sh update\n")
 		} else {
-			sb.WriteString("Status: ✅ You are running the latest version.\n")
+			sb.WriteString("Status: You are running the latest CFmcp version.\n")
 		}
 		if info.CheckError != "" {
 			sb.WriteString(fmt.Sprintf("Notice: %s\n", info.CheckError))
