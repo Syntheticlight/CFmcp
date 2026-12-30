@@ -7,76 +7,160 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+
+	"github.com/Syntheticlight/CFmcp/internal/cf"
 )
+
+const (
+	RoleAdmin    = "admin"
+	RoleReadOnly = "readonly"
+
+	CanonicalClientIPHeader      = "X-CFMCP-Client-IP"
+	CanonicalClientCountryHeader = "X-CFMCP-Client-Country"
+	CanonicalCFRayHeader         = "X-CFMCP-CF-Ray"
+	CanonicalAuthRoleHeader      = "X-CFMCP-Auth-Role"
+	CanonicalCFIdentityHeader    = "X-CFMCP-CF-Identity"
+)
+
+// Options configures authentication and RBAC for the middleware.
+type Options struct {
+	AdminToken     string
+	ReadOnlyToken  string
+	AccessVerifier *cf.AccessVerifier
+	AccessRequired bool
+}
+
+// RequestMeta holds server-owned request metadata parsed by the auth middleware.
+type RequestMeta struct {
+	ClientIP   string
+	Country    string
+	CFRay      string
+	Role       string
+	CFIdentity string
+}
 
 // Middleware holds authentication settings.
 type Middleware struct {
-	token string
+	adminToken     string
+	readOnlyToken  string
+	accessVerifier *cf.AccessVerifier
+	accessRequired bool
 }
 
-// NewMiddleware creates an Auth middleware instance.
+// NewMiddleware creates a basic admin-token-only Auth middleware instance.
 func NewMiddleware(token string) *Middleware {
+	return NewMiddlewareWithOptions(Options{AdminToken: token})
+}
+
+// NewMiddlewareWithOptions creates an Auth middleware with optional read-only
+// token RBAC and Cloudflare Access Zero Trust JWT verification.
+func NewMiddlewareWithOptions(opts Options) *Middleware {
 	return &Middleware{
-		token: token,
+		adminToken:     strings.TrimSpace(opts.AdminToken),
+		readOnlyToken:  strings.TrimSpace(opts.ReadOnlyToken),
+		accessVerifier: opts.AccessVerifier,
+		accessRequired: opts.AccessRequired,
 	}
 }
 
-// Authenticate verifies the incoming request for a valid token.
-// Supports:
-// 1. Authorization: Bearer <TOKEN>
-// 2. X-API-Key: <TOKEN>
-// 3. Query param: ?token=<TOKEN>
-// 4. URL path prefix/segment matching /mcp/<TOKEN>/...
+// Authenticate verifies incoming requests against Cloudflare Access JWT and/or
+// configured admin/readonly tokens.
 func (m *Middleware) Authenticate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		setCanonicalClientHeaders(r)
+		r.Header.Del(CanonicalAuthRoleHeader)
+		r.Header.Del(CanonicalCFIdentityHeader)
 
-		// Set CORS headers for all requests (essential for browser-based clients like ChatGPT Web / Gemini)
+		// Set CORS headers for browser-based MCP clients (ChatGPT Web, Gemini)
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS, PUT, DELETE, HEAD")
 		w.Header().Set("Access-Control-Allow-Headers", "*")
 		w.Header().Set("Access-Control-Expose-Headers", "*")
 
-		// Automatically disable proxy buffering in Nginx, Caddy, Cloudflare, Traefik, etc.
+		// Disable proxy buffering in Cloudflare, Nginx, Caddy, Traefik, etc.
 		w.Header().Set("X-Accel-Buffering", "no")
 		w.Header().Set("Cache-Control", "no-cache, no-transform")
 
-		// Allow CORS preflight OPTIONS requests without requiring authentication
 		if r.Method == http.MethodOptions {
 			w.Header().Set("Access-Control-Max-Age", "86400")
 			w.WriteHeader(http.StatusOK)
 			return
 		}
 
-		// Public health check endpoints bypass authentication
+		// Public zero-leakage health endpoints bypass authentication
 		if r.URL.Path == "/health" || r.URL.Path == "/healthz" {
 			next.ServeHTTP(w, r)
 			return
 		}
 
-		if m.token == "" {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusInternalServerError)
-			_, _ = w.Write([]byte(`{"error":"server authentication token not configured"}`))
+		hasTokens := m.adminToken != "" || m.readOnlyToken != ""
+		if !hasTokens && m.accessVerifier == nil {
+			writeJSONError(w, http.StatusInternalServerError, "server authentication is not configured")
+			return
+		}
+
+		// Verify Cloudflare Access JWT when configured.
+		var cfClaims *cf.AccessClaims
+		if m.accessVerifier != nil {
+			if claims, err := m.accessVerifier.VerifyRequest(r); err == nil {
+				cfClaims = claims
+			} else if m.accessRequired {
+				writeJSONError(w, http.StatusUnauthorized, "unauthorized: valid Cloudflare Access JWT required")
+				return
+			}
+		} else if m.accessRequired {
+			writeJSONError(w, http.StatusInternalServerError, "Cloudflare Access is required but verifier is not configured")
 			return
 		}
 
 		clientToken := extractToken(r)
-		if !constantTimeCompare(clientToken, m.token) {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusUnauthorized)
-			_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
+		role := m.matchTokenRole(clientToken)
+
+		switch {
+		case m.accessRequired:
+			// CF Access already succeeded above. If tokens are configured, require one too.
+			if hasTokens && role == "" {
+				writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+				return
+			}
+			if role == "" {
+				role = RoleAdmin
+			}
+		case cfClaims != nil && role == "":
+			// Optional CF Access mode: a valid CF Access JWT alone grants admin access.
+			role = RoleAdmin
+		case role == "":
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
 			return
+		}
+
+		r.Header.Set(CanonicalAuthRoleHeader, role)
+		if cfClaims != nil && cfClaims.Identity() != "" {
+			r.Header.Set(CanonicalCFIdentityHeader, cfClaims.Identity())
 		}
 
 		next.ServeHTTP(w, r)
 	})
 }
 
-const (
-	CanonicalClientIPHeader      = "X-CFMCP-Client-IP"
-	CanonicalClientCountryHeader = "X-CFMCP-Client-Country"
-)
+func (m *Middleware) matchTokenRole(clientToken string) string {
+	if clientToken == "" {
+		return ""
+	}
+	if m.adminToken != "" && constantTimeCompare(clientToken, m.adminToken) {
+		return RoleAdmin
+	}
+	if m.readOnlyToken != "" && constantTimeCompare(clientToken, m.readOnlyToken) {
+		return RoleReadOnly
+	}
+	return ""
+}
+
+func writeJSONError(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write([]byte(`{"error":"` + msg + `"}`))
+}
 
 func remoteHost(remoteAddr string) string {
 	host, _, err := net.SplitHostPort(remoteAddr)
@@ -108,21 +192,31 @@ func trustedProxyPeer(host string) bool {
 	return ip != nil && (ip.IsLoopback() || ip.IsPrivate())
 }
 
-// setCanonicalClientHeaders converts proxy-controlled identity headers into
-// server-owned canonical headers. Forwarded headers are trusted only when the
-// immediate peer is loopback/private (the normal Cloudflare Tunnel, FRP, Nginx
-// or local reverse-proxy deployment). Direct public clients cannot spoof the
-// IP used for request logs.
+func sanitizeHeaderValue(value string, maxLen int) string {
+	v := strings.TrimSpace(value)
+	if len(v) > maxLen {
+		v = v[:maxLen]
+	}
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, v)
+}
+
 func setCanonicalClientHeaders(r *http.Request) {
 	peer := remoteHost(r.RemoteAddr)
 	clientIP := peer
 	country := "DIRECT"
+	cfRay := ""
 
 	if trustedProxyPeer(peer) {
-		country = strings.TrimSpace(r.Header.Get("CF-IPCountry"))
+		country = sanitizeHeaderValue(r.Header.Get("CF-IPCountry"), 16)
 		if country == "" {
 			country = "LOCAL"
 		}
+		cfRay = sanitizeHeaderValue(r.Header.Get("CF-Ray"), 64)
 
 		switch {
 		case validForwardedIP(r.Header.Get("CF-Connecting-IP")) != "":
@@ -139,6 +233,11 @@ func setCanonicalClientHeaders(r *http.Request) {
 	}
 	r.Header.Set(CanonicalClientIPHeader, clientIP)
 	r.Header.Set(CanonicalClientCountryHeader, country)
+	if cfRay != "" {
+		r.Header.Set(CanonicalCFRayHeader, cfRay)
+	} else {
+		r.Header.Del(CanonicalCFRayHeader)
+	}
 }
 
 // ResolveClientIP returns the canonical client IP and country parsed by the
@@ -161,25 +260,46 @@ func ResolveClientIP(r *http.Request) (string, string) {
 	return peer, "DIRECT"
 }
 
+// ResolveRequestMeta extracts canonical request metadata from MCP tool headers.
+func ResolveRequestMeta(header http.Header) RequestMeta {
+	if header == nil {
+		return RequestMeta{ClientIP: "local", Country: "LOCAL", Role: RoleAdmin}
+	}
+	meta := RequestMeta{
+		ClientIP:   strings.TrimSpace(header.Get(CanonicalClientIPHeader)),
+		Country:    strings.TrimSpace(header.Get(CanonicalClientCountryHeader)),
+		CFRay:      strings.TrimSpace(header.Get(CanonicalCFRayHeader)),
+		Role:       strings.TrimSpace(header.Get(CanonicalAuthRoleHeader)),
+		CFIdentity: strings.TrimSpace(header.Get(CanonicalCFIdentityHeader)),
+	}
+	if meta.ClientIP == "" {
+		meta.ClientIP = "local"
+	}
+	if meta.Country == "" {
+		meta.Country = "LOCAL"
+	}
+	if meta.Role == "" {
+		// Direct unit test calls bypass HTTP middleware and default to admin.
+		meta.Role = RoleAdmin
+	}
+	return meta
+}
+
 // extractToken extracts token from Header, Query, or Path.
 func extractToken(r *http.Request) string {
-	// 1. Check Authorization Header: Bearer <TOKEN>
 	authHeader := r.Header.Get("Authorization")
 	if len(authHeader) > 7 && strings.EqualFold(authHeader[:7], "bearer ") {
 		return strings.TrimSpace(authHeader[7:])
 	}
 
-	// 2. Check X-API-Key Header
 	if apiKey := strings.TrimSpace(r.Header.Get("X-API-Key")); apiKey != "" {
 		return apiKey
 	}
 
-	// 3. Check Query parameter ?token=<TOKEN>
 	if qToken := strings.TrimSpace(r.URL.Query().Get("token")); qToken != "" {
 		return qToken
 	}
 
-	// 4. Check URL path prefix: e.g., /mcp/<TOKEN>/sse or /mcp/<TOKEN>/messages
 	path := r.URL.Path
 	if strings.HasPrefix(path, "/mcp/") {
 		parts := strings.Split(strings.TrimPrefix(path, "/mcp/"), "/")
@@ -202,16 +322,16 @@ func constantTimeCompare(a, b string) bool {
 	return subtle.ConstantTimeCompare(ha[:], hb[:]) == 1
 }
 
-// SanitizeURL structurally removes credentials from request URIs before
-// logging. Query parsing handles percent-encoding, while the /mcp/<token>/...
-// credential segment is redacted regardless of the token's encoded spelling.
-func SanitizeURL(rawURI string, token string) string {
+// SanitizeURL structurally removes credentials from request URIs before logging.
+func SanitizeURL(rawURI string, secrets ...string) string {
 	u, err := url.ParseRequestURI(rawURI)
 	if err != nil {
 		safe := rawURI
-		for _, candidate := range []string{token, url.PathEscape(token), url.QueryEscape(token)} {
-			if candidate != "" {
-				safe = strings.ReplaceAll(safe, candidate, "[REDACTED]")
+		for _, token := range secrets {
+			for _, candidate := range []string{token, url.PathEscape(token), url.QueryEscape(token)} {
+				if candidate != "" {
+					safe = strings.ReplaceAll(safe, candidate, "[REDACTED]")
+				}
 			}
 		}
 		return safe
@@ -224,8 +344,12 @@ func SanitizeURL(rawURI string, token string) string {
 			parts[2] = "[REDACTED]"
 			path = strings.Join(parts, "/")
 		}
-	} else if token != "" {
-		path = strings.ReplaceAll(path, token, "[REDACTED]")
+	} else {
+		for _, token := range secrets {
+			if token != "" {
+				path = strings.ReplaceAll(path, token, "[REDACTED]")
+			}
+		}
 	}
 
 	query := u.Query()

@@ -1,0 +1,28 @@
+services:
+  cfmcp:
+    build: .
+    container_name: cfmcp
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      HOST: 0.0.0.0
+      PORT: "2232"
+      WORKSPACE_PATH: /workspace
+    volumes:
+      - ./workspace:/workspace
+      - ./data:/data
+    # Bind only internally when paired with cloudflared sidecar below.
+    expose:
+      - "2232"
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: cfmcp-cloudflared
+    restart: unless-stopped
+    depends_on:
+      - cfmcp
+    # For a named tunnel, set TUNNEL_TOKEN in .env and uncomment:
+    # command: tunnel --no-autoupdate run --token ${TUNNEL_TOKEN}
+    # For a quick zero-config trial tunnel:
+    command: tunnel --no-autoupdate --url http://cfmcp:2232

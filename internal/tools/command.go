@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Syntheticlight/CFmcp/internal/security"
@@ -23,10 +24,11 @@ const (
 )
 
 // RegisterCommandTool registers execute_command tool to MCP server.
-func RegisterCommandTool(s *server.MCPServer, workspaceRoot string, defaultTimeout time.Duration) {
+func RegisterCommandTool(s *server.MCPServer, workspaceRoot string, defaultTimeout time.Duration, opts ...RuntimeDeps) {
 	if defaultTimeout <= 0 {
 		defaultTimeout = DefaultExecTimeout
 	}
+	deps := resolveDeps(opts)
 
 	tool := mcp.NewTool("execute_command",
 		mcp.WithDescription("Execute a shell command starting in the workspace with strict timeout and bounded captured output. The shell inherits the server process OS permissions and is not a filesystem sandbox."),
@@ -43,15 +45,26 @@ func RegisterCommandTool(s *server.MCPServer, workspaceRoot string, defaultTimeo
 
 	s.AddTool(tool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		start := time.Now()
+		meta, roleErr := requireRole(request.Header, true)
+		if roleErr != nil {
+			recordAudit(deps.Audit, "execute_command", meta, start, "denied", roleErr.Error())
+			return mcp.NewToolResultError(roleErr.Error()), nil
+		}
 
 		command, err := request.RequireString("command")
 		if err != nil || command == "" {
 			return mcp.NewToolResultError("argument 'command' is required and must be a non-empty string"), nil
 		}
 
+		if err := deps.CommandPolicy.Check(command); err != nil {
+			recordAudit(deps.Audit, "execute_command", meta, start, "denied", err.Error())
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+
 		workDirStr := request.GetString("work_dir", "")
 		execDir, err := security.SafePath(workspaceRoot, workDirStr)
 		if err != nil {
+			recordAudit(deps.Audit, "execute_command", meta, start, "error", "invalid work_dir")
 			return mcp.NewToolResultError(fmt.Sprintf("security violation for work_dir: %v", err)), nil
 		}
 
@@ -63,7 +76,7 @@ func RegisterCommandTool(s *server.MCPServer, workspaceRoot string, defaultTimeo
 			}
 			timeout = time.Duration(tSec * float64(time.Second))
 		} else if tSec < 0 {
-			timeout = 0 // any negative value (e.g. -1) indicates unlimited execution
+			timeout = 0
 		}
 
 		shellBin, shellArgs, err := resolveCommandInvocation(request.GetString("shell", ""), command)
@@ -91,12 +104,12 @@ func RegisterCommandTool(s *server.MCPServer, workspaceRoot string, defaultTimeo
 
 		cmdErr := cmd.Run()
 
-		rawStdout := stdoutBuf.String()
-		rawStderr := stderrBuf.String()
+		rawStdout := stdoutBuf.DecodedString()
+		rawStderr := stderrBuf.DecodedString()
 		stdoutStr := rawStdout
 		stderrStr := rawStderr
 		if stdoutBuf.Truncated() {
-			stdoutStr += "\n... [stdout truncated at 4MB while command was running. Tip: redirect large output to file with > file.log]"
+			stdoutStr += "\n... [stdout truncated at 4MB while command was running. Tip: use start_task or redirect output to a file]"
 		}
 		if stderrBuf.Truncated() {
 			stderrStr += "\n... [stderr truncated at 4MB while command was running]"
@@ -114,18 +127,22 @@ func RegisterCommandTool(s *server.MCPServer, workspaceRoot string, defaultTimeo
 			StdoutTruncated: stdoutBuf.Truncated(),
 			StderrTruncated: stderrBuf.Truncated(),
 		}
+		status, auditErr := "ok", ""
 		if cmdErr != nil {
 			result.ExitCode = -1
 			if cmd.ProcessState != nil {
 				result.ExitCode = cmd.ProcessState.ExitCode()
 			}
+			status, auditErr = "error", fmt.Sprintf("exit %d", result.ExitCode)
 			output = fmt.Sprintf("Command exited with status error: %v\n%s", cmdErr, output)
 		}
 		if result.TimedOut {
 			result.Success = false
+			status, auditErr = "timeout", "timed out"
 			output = fmt.Sprintf("command timed out after %v\nPartial Output:\n%s", timeout, output)
 		}
 
+		recordAudit(deps.Audit, "execute_command", meta, start, status, auditErr)
 		response := mcp.NewToolResultStructured(result, output)
 		response.IsError = result.TimedOut || execCtx.Err() == context.Canceled
 		return response, nil
@@ -173,7 +190,9 @@ func resolveCommandInvocation(requestedShell, command string) (string, []string,
 	}
 }
 
+// cappedBuffer is a mutex-protected bounded buffer safe for streaming task reads.
 type cappedBuffer struct {
+	mu        sync.Mutex
 	buf       bytes.Buffer
 	limit     int
 	truncated bool
@@ -185,6 +204,9 @@ func newCappedBuffer(limit int) *cappedBuffer {
 
 func (b *cappedBuffer) Write(p []byte) (int, error) {
 	originalLen := len(p)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
 	if b.limit <= 0 {
 		b.truncated = b.truncated || originalLen > 0
 		return originalLen, nil
@@ -207,10 +229,46 @@ func (b *cappedBuffer) Write(p []byte) (int, error) {
 }
 
 func (b *cappedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	return b.buf.String()
 }
 
+func (b *cappedBuffer) DecodedString() string {
+	b.mu.Lock()
+	cp := append([]byte(nil), b.buf.Bytes()...)
+	b.mu.Unlock()
+	return decodeCommandOutput(cp)
+}
+
+func (b *cappedBuffer) DecodedSlice(offset, limit int) (text string, total int, nextOffset int, hasMore bool, truncated bool) {
+	b.mu.Lock()
+	cp := append([]byte(nil), b.buf.Bytes()...)
+	truncated = b.truncated
+	b.mu.Unlock()
+
+	decoded := decodeCommandOutput(cp)
+	raw := []byte(decoded)
+	total = len(raw)
+	if offset < 0 {
+		offset = 0
+	}
+	if offset > total {
+		offset = total
+	}
+	if limit <= 0 {
+		limit = 65536
+	}
+	end := offset + limit
+	if end > total {
+		end = total
+	}
+	return string(raw[offset:end]), total, end, end < total, truncated
+}
+
 func (b *cappedBuffer) Truncated() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	return b.truncated
 }
 

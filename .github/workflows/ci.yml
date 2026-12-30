@@ -38,7 +38,7 @@ jobs:
           cache: true
 
       - name: Validate shell scripts
-        run: bash -n scripts/daemon.sh
+        run: bash -n scripts/daemon.sh scripts/install.sh
 
       - name: Gofmt
         shell: bash

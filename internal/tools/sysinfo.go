@@ -16,10 +16,11 @@ import (
 var startTime = time.Now()
 
 // RegisterSysInfoTool registers system_status, system_info, and check_update tools.
-func RegisterSysInfoTool(s *server.MCPServer, serverName ...string) {
-	resolvedName := "CFmcp"
-	if len(serverName) > 0 && strings.TrimSpace(serverName[0]) != "" {
-		resolvedName = strings.TrimSpace(serverName[0])
+func RegisterSysInfoTool(s *server.MCPServer, serverName string, opts ...RuntimeDeps) {
+	deps := resolveDeps(opts)
+	resolvedName := strings.TrimSpace(serverName)
+	if resolvedName == "" {
+		resolvedName = deps.ServerName
 	}
 
 	statusHandler := func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -37,7 +38,11 @@ func RegisterSysInfoTool(s *server.MCPServer, serverName ...string) {
 			sb.WriteString(fmt.Sprintf("Hostname:          %s\n", hostname))
 		}
 		sb.WriteString(fmt.Sprintf("Server Version:    %s\n", updater.CurrentVersion))
-		sb.WriteString("Auth Mode:         Token Auth (plain MCP, no 2FA)\n")
+		sb.WriteString(fmt.Sprintf("Permission Mode:   %s\n", deps.Mode))
+		sb.WriteString(fmt.Sprintf("Cloudflare Access: %v\n", deps.CFAccessEnabled))
+		if deps.CustomToolsCount > 0 {
+			sb.WriteString(fmt.Sprintf("Custom Recipes:    %d\n", deps.CustomToolsCount))
+		}
 		if upInfo.HasUpdate {
 			sb.WriteString(fmt.Sprintf("Update Available:  YES (%s)\n", upInfo.LatestVersion))
 			sb.WriteString(fmt.Sprintf("Release URL:       %s\n\n", upInfo.ReleaseURL))
@@ -58,28 +63,31 @@ func RegisterSysInfoTool(s *server.MCPServer, serverName ...string) {
 		sb.WriteString(fmt.Sprintf("GC Cycles:         %d\n", m.NumGC))
 
 		result := SystemStatusOutput{
-			ServerName:      resolvedName,
-			Hostname:        hostname,
-			Version:         updater.CurrentVersion,
-			LatestVersion:   upInfo.LatestVersion,
-			UpdateAvailable: upInfo.HasUpdate,
-			ReleaseURL:      upInfo.ReleaseURL,
-			OS:              runtime.GOOS,
-			Architecture:    runtime.GOARCH,
-			LogicalCPUs:     runtime.NumCPU(),
-			Goroutines:      runtime.NumGoroutine(),
-			UptimeSeconds:   int64(uptime / time.Second),
-			AllocatedRAMMB:  float64(m.Alloc) / 1024 / 1024,
-			RuntimeSysMB:    float64(m.Sys) / 1024 / 1024,
-			HeapAllocatedMB: float64(m.HeapAlloc) / 1024 / 1024,
-			GCCycles:        m.NumGC,
+			ServerName:       resolvedName,
+			Hostname:         hostname,
+			Version:          updater.CurrentVersion,
+			LatestVersion:    upInfo.LatestVersion,
+			UpdateAvailable:  upInfo.HasUpdate,
+			ReleaseURL:       upInfo.ReleaseURL,
+			PermissionMode:   string(deps.Mode),
+			CloudflareAccess: deps.CFAccessEnabled,
+			CustomToolsCount: deps.CustomToolsCount,
+			OS:               runtime.GOOS,
+			Architecture:     runtime.GOARCH,
+			LogicalCPUs:      runtime.NumCPU(),
+			Goroutines:       runtime.NumGoroutine(),
+			UptimeSeconds:    int64(uptime / time.Second),
+			AllocatedRAMMB:   float64(m.Alloc) / 1024 / 1024,
+			RuntimeSysMB:     float64(m.Sys) / 1024 / 1024,
+			HeapAllocatedMB:  float64(m.HeapAlloc) / 1024 / 1024,
+			GCCycles:         m.NumGC,
 		}
 
 		return mcp.NewToolResultStructured(result, sb.String()), nil
 	}
 
 	toolStatus := mcp.NewTool("system_status",
-		mcp.WithDescription("Get server name, hostname, OS/architecture, logical CPU count, Go process memory/runtime metrics, and version update information. Read-only tool."),
+		mcp.WithDescription("Get server name, hostname, permission mode, Cloudflare Access status, OS/architecture, CPU, Go process memory/runtime metrics, and version update information. Read-only tool."),
 		mcp.WithReadOnlyHintAnnotation(true),
 		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithIdempotentHintAnnotation(true),

@@ -1,99 +1,170 @@
-# CFmcp — Lightweight Remote MCP Server for Cloudflare Tunnel
+# CFmcp — Native Cloudflare Tunnel Remote MCP Server
+
+[![CI](https://github.com/Syntheticlight/CFmcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Syntheticlight/CFmcp/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Syntheticlight/CFmcp)](https://github.com/Syntheticlight/CFmcp/releases)
+[![Go](https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go&logoColor=white)](go.mod)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+> **10 MB 单文件 Go 服务，原生深度联动 Cloudflare Tunnel & Zero Trust，30 秒让 Gemini / ChatGPT / Claude 远程安全接管你的 Linux VPS、Windows 主机、macOS 与边缘设备。**
+>
+> **Single ~10 MB Go binary native to Cloudflare Tunnel & Zero Trust — connect Gemini, ChatGPT, or Claude to your Linux, Windows, macOS, or edge devices in 30 seconds.**
 
 [中文文档](#中文文档) | [English Documentation](#english-documentation)
+
+---
+
+```mermaid
+flowchart LR
+    AI["Gemini / ChatGPT / Claude"] -->|HTTPS MCP Streamable / SSE| CF["Cloudflare Edge + Optional Access JWT"]
+    CF -->|Outbound Tunnel| CFD["cloudflared (127.0.0.1)"]
+    CFD --> CFM["CFmcp (~10MB Go Binary)"]
+    CFM --> FS["os.Root Workspace Files"]
+    CFM --> SH["Sync & Async Shell Tasks"]
+    CFM --> RC["tools.yaml Recipes"]
+```
 
 ---
 
 <a name="中文文档"></a>
 ## 中文文档
 
-`CFmcp`（原名 `2cfa-mcp`）是一个专为 **Cloudflare Tunnel**、**Android Termux**、**轻量 Linux VPS**、**树莓派** 和 **Windows 主机** 打造的**极轻量、零依赖、开箱即用**的远程 **Model Context Protocol (MCP)** 服务端（Go 编写，常驻内存 ~10–15MB）。
+### 为什么选择 CFmcp？
 
-`v2.0.0` 起已彻底移除冗繁的 2FA 门禁和 Web 控制台，回归简洁高效的**纯令牌鉴权 MCP 服务**，原生兼容 **Gemini Connected Apps**、**ChatGPT Web**、**Claude** 等标准远程 MCP 客户端。
+- **极致轻量，零运行时依赖**：Go 静态单文件，常驻内存 ~10–15 MB，告别 Node.js / Python 上百 MB 的负担。
+- **Cloudflare 原生深度联动**：
+  - **`CFmcp --quick-tunnel`**：没有域名？一键自动拉起 `trycloudflare.com` 临时隧道，30 秒体验 AI 远程控机。
+  - **`CFmcp cf-setup`**：一条命令调用 Cloudflare API v4 自动写入 Tunnel Ingress（保留现有全部路由与兜底规则）并创建/更新 Proxied CNAME DNS 记录，支持 `--dry-run`。
+  - **Cloudflare Access Zero Trust JWT**：纯 Go 标准库校验 `CF-Access-Jwt-Assertion` / `CF_Authorization`（RS/ES 256/384/512 + JWKS 自动缓存与密钥轮换），支持可选或强制模式，甚至可免 URL Token 接入。
+  - **`CFmcp tunnel status`**：探测本地 `cloudflared` `/ready` 与 HA 连接数；日志与 JSONL 审计自动记录真实 `CF-Ray`、客户端 IP、国家与 Access 身份。
+- **突破 Cloudflare 100 秒超时**：内置 `start_task` / `task_status` / `list_tasks` / `stop_task` 异步后台任务工具，分页拉取流式输出，长编译/下载再也不会被 CF 掐断。
+- **安全可分级（无繁琐 2FA）**：
+  - 启动档位 `--mode readonly | workspace | full`
+  - 可选独立 `READONLY_TOKEN`（`full` 模式下也只允许调用只读工具）
+  - 可选 `ALLOW_COMMANDS` / `DENY_PATTERNS` 命令策略 + 脱敏 JSONL 审计日志（绝不记录命令参数、文件内容与令牌）
+  - `os.Root` 工作区硬隔离，防软链接逃逸与竞态
+- **开箱即用**：`CFmcp init` 生成 `.env` 与高熵令牌，`CFmcp service install` 自动注册开机自启（`systemd` / `runit` / `launchd` / Windows 计划任务）；Windows 下自动将 GBK/GB18030 中文输出转码为 UTF-8，且 `cmd.exe /d /c` 禁用 AutoRun、支持 `shell="powershell"`。
 
-### v2.0.0 核心改进
-- **更名为 `CFmcp`，彻底移除 2FA**：去掉 `setup_2fa` / `unlock_gate` / `lock_gate`、`/gate` 控制台和 `go-qrcode` 依赖，连接零摩擦。
-- **支持 `HOST` 绑定与 `SERVER_NAME` 多节点标识**：推荐 `HOST=127.0.0.1` 仅通过 Cloudflare Tunnel 暴露；多台设备接入同一个 Gemini/ChatGPT 账号时可通过 `SERVER_NAME`（如 `CFmcp-OP2`、`CFmcp-OP3`、`CFmcp-TY`）清晰区分，并在 `system_status` 中返回 `hostname`。
-- **协议与稳定性增强**：Streamable HTTP 增加 30 秒心跳（防 CF Tunnel 长连接断流），启用 `WithRecovery()` 防工具异常拖垮服务，响应 `HEAD /mcp/<TOKEN>` 探针（适配 Gemini 预检），全部 7 个工具声明标准 MCP Annotations（`readOnlyHint` / `destructiveHint` / `idempotentHint` / `openWorldHint`）与 `outputSchema`。
-- **安全与体验优化**：
-  - Token 校验先做 SHA-256 再常量时间比较（不泄露长度），支持 `Bearer`、`X-API-Key`、`?token=` 和 `/mcp/<TOKEN>` 四种方式。
-  - `loadDotEnv` 兼容 Windows UTF-8 BOM 与 CRLF。
-  - `list_dir` 改为目录优先、字母序稳定排列；`read_file` 支持 `start_line` / `end_line` 行切片读取。
-  - Windows `execute_command` 调用 `cmd.exe` 自动追加 `/d` 禁用 AutoRun，并支持可选 `shell="powershell"`。
-  - 后台更新检查支持随服务退出优雅取消，且正确比较 SemVer 预发布版本。
+---
 
-### 核心 MCP 工具（共 7 个）
+### 1 分钟快速上手
 
-| 工具名称 | 功能 | 常用参数 |
-| :--- | :--- | :--- |
-| `execute_command` | 执行 Shell 命令（支持超时、树级进程终止、有界输出捕获） | `command`, `work_dir`, `shell` (`cmd`/`powershell` 或 `sh`/`bash`), `timeout_seconds` |
-| `read_file` | 读取工作区内文件（`os.Root` 防软链接逃逸，10MB 上限，支持按行切片） | `path`, `start_line`, `end_line` |
-| `write_file` | 写入或覆盖工作区文件（自动递归建目录） | `path`, `content` |
-| `list_dir` | 列出工作区目录（目录优先、按字母序排序，上限 2000 项） | `path` |
-| `system_status` | 查看节点名、主机名、OS/架构、CPU、内存、运行时间、更新状态 | 无 |
-| `system_info` | `system_status` 别名 | 无 |
-| `check_update` | 检查 GitHub `Syntheticlight/CFmcp` 最新版本 | `force` |
+#### 1. 一行安装（自动校验 SHA-256）
 
-> **安全提示**：`read_file` / `write_file` / `list_dir` 通过 `os.Root` 严格限制在 `WORKSPACE_PATH` 内；`execute_command` 继承服务进程系统权限，请使用高熵随机令牌（如 `openssl rand -hex 32`）并妥善保管完整 MCP URL，建议设置 `HOST=127.0.0.1` 仅经 Cloudflare Tunnel 暴露。
-
-### 快速部署
-
-#### 1. 配置文件 `.env`
-```ini
-HOST=127.0.0.1
-PORT=2232
-SERVER_NAME=CFmcp
-AUTH_TOKEN=your-high-entropy-hex-token
-WORKSPACE_PATH=./workspace
-EXEC_TIMEOUT=120
-```
-
-#### 2. 编译
+**Linux / macOS / Termux：**
 ```bash
-make build                # 本机
-make build-android-arm64  # Android Termux ARM64
-make build-linux-amd64    # Linux VPS AMD64
-make build-linux-arm64    # Linux / Raspberry Pi ARM64
-make build-windows-amd64  # Windows AMD64
+curl -fsSL https://raw.githubusercontent.com/Syntheticlight/CFmcp/main/scripts/install.sh | sh
 ```
 
-#### 3. 命令行参数（敏感密钥仅从 `.env`/环境变量读取，不接受 CLI 参数）
-```text
--host       绑定地址（环境变量 HOST，推荐 127.0.0.1）
--port       监听端口（环境变量 PORT，默认 2232）
--name       MCP 服务节点名（环境变量 SERVER_NAME，默认 CFmcp）
--workspace  工作区目录（环境变量 WORKSPACE_PATH，默认 .）
--timeout    默认命令超时秒数（环境变量 EXEC_TIMEOUT，默认 120）
+**Windows PowerShell：**
+```powershell
+irm https://raw.githubusercontent.com/Syntheticlight/CFmcp/main/scripts/install.ps1 | iex
 ```
 
-#### 4. 连接客户端
-- **健康检查**：`https://<你的域名>/health`（严格零泄露，仅返回 `{"status":"ok"}`）
-- **Gemini Connected Apps（英文界面 `Create custom app`）**：填入 `https://<你的域名>/mcp/<AUTH_TOKEN>`
-- **ChatGPT Web**：SSE 模式填入 `https://<你的域名>/mcp/<AUTH_TOKEN>/sse`，或使用 Header `Authorization: Bearer <AUTH_TOKEN>` / `X-API-Key: <AUTH_TOKEN>`
+#### 2. 初始化配置
+```bash
+CFmcp init --domain mcp.example.com --with-readonly-token
+```
+自动生成 `.env`（`0600` 权限）、64 位十六进制随机 `AUTH_TOKEN`、`workspace/`，并打印可直接复制的 Gemini / ChatGPT 连接格式。
+
+#### 3. 两种方式接入 Cloudflare Tunnel
+
+**方式 A：零配置体验（无需域名）**
+```bash
+CFmcp --quick-tunnel
+```
+
+**方式 B：一条命令绑定固定域名（推荐）**
+```bash
+export CF_API_TOKEN="你的 API Token（需 Tunnel Edit + DNS Edit 权限）"
+CFmcp cf-setup --hostname mcp.example.com --service http://127.0.0.1:2232 --dry-run
+CFmcp cf-setup --hostname mcp.example.com --service http://127.0.0.1:2232
+```
+
+#### 4. 注册开机自启
+```bash
+CFmcp service install --dry-run   # 预览
+CFmcp service install           # Linux systemd / Termux runit / macOS launchd / Windows 计划任务
+```
+
+#### 5. Docker Compose 一键运行（含 `cloudflared` sidecar）
+```bash
+cp .env.example .env  # 填入 AUTH_TOKEN
+docker compose up -d
+```
+
+---
+
+### 接入 AI 客户端
+
+#### Gemini Connected Apps（重要：英文界面入口）
+> 目前 Gemini 中文界面隐藏了自定义连接器入口，打开英文链接即可看到 `Create custom app`：
+1. 打开 `https://gemini.google.com/customize/connectors?hl=en`
+2. 点击 **Create custom app**
+3. 填入 `https://<你的域名>/mcp/<AUTH_TOKEN>`（若多台设备，可在 `.env` 中设 `SERVER_NAME=CFmcp-NodeA` 自动区分）
+4. 点击 **Next** → 勾选信任确认 → **Connect**
+5. 在新对话中输入 `@` 即可调用该节点工具。
+
+#### ChatGPT Web / Claude / Cursor
+- **URL 路径模式（SSE）**：`https://<你的域名>/mcp/<AUTH_TOKEN>/sse`
+- **Header 模式（推荐）**：URL 填 `https://<你的域名>/mcp`，Header 传 `Authorization: Bearer <AUTH_TOKEN>` 或 `X-API-Key: <AUTH_TOKEN>`
+
+---
+
+### 内置工具清单（共 14 个，全部声明 MCP Annotations 与 `outputSchema`）
+
+| 工具名 | 权限档位 | 角色 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `read_file` | `readonly`+ | 读 | 读取工作区文件（10MB 上限，支持 `start_line` / `end_line` 行切片） |
+| `list_dir` | `readonly`+ | 读 | 目录列表（目录优先、按字母序排序，上限 2000 项） |
+| `search_files` | `readonly`+ | 读 | 工作区内按 glob 或子串搜索文件（自动跳过 `.git`、`node_modules`、软链接） |
+| `grep_text` | `readonly`+ | 读 | 工作区内字面量/正则文本搜索（跳过二进制与 >2MB 文件） |
+| `system_status` / `system_info` | `readonly`+ | 读 | 查看节点名、主机名、权限档位、CF Access 状态、CPU/内存/运行时间 |
+| `check_update` | `readonly`+ | 读 | 检查 GitHub 最新 Release |
+| `task_status` / `list_tasks` | `readonly`+ | 读 | 查询后台异步任务状态与分页输出 |
+| `write_file` | `workspace`+ | 写 | 写入或覆盖工作区文件 |
+| `edit_file` | `workspace`+ | 写 | 精确局部替换（默认要求唯一匹配，省 Token 且防误改） |
+| `execute_command` | `full` | 写 | 同步执行命令（Windows 自动 GB18030→UTF-8、`cmd /d /c`、可选 `powershell`） |
+| `start_task` | `full` | 写 | 后台异步启动长任务，彻底绕开 Cloudflare 100 秒超时 |
+| `stop_task` | `full` | 写 | 终止后台任务及子进程树 |
+
+### 声明式自定义工具宏（`tools.yaml`）
+
+在 `.env` 设置 `TOOLS_CONFIG=./tools.yaml`（参考 [tools.example.yaml](tools.example.yaml)），只需几行 YAML 即可把常用运维命令变成带参数正则校验的标准 MCP 工具；**默认禁止注入 Shell 元字符**（`; | & \` $ ( ) < >`），无需开放危险的 `execute_command`。
 
 ---
 
 <a name="english-documentation"></a>
 ## English Documentation
 
-`CFmcp` (formerly `2cfa-mcp`) is an ultra-lightweight, zero-dependency remote **Model Context Protocol (MCP)** server written in Go for **Cloudflare Tunnel**, **Android Termux**, **Linux VPS**, **Raspberry Pi**, and **Windows**.
+`CFmcp` (formerly `2cfa-mcp`) is an ultra-lightweight (~10–15 MB RAM), single-binary Go remote **Model Context Protocol (MCP)** server engineered natively for **Cloudflare Tunnel**, **Cloudflare Access Zero Trust**, **Gemini Connected Apps**, **ChatGPT Web**, and **Claude**.
 
-Starting from `v2.0.0`, all 2FA gate/TOTP/dashboard code has been removed in favor of a clean, standard token-authenticated MCP server that works seamlessly with **Gemini Connected Apps**, **ChatGPT Web**, and **Claude**.
-
-### Key Features (v2.0.0)
-- **Plain Token Auth (No 2FA)**: Supports `Authorization: Bearer`, `X-API-Key`, `?token=`, and path token `/mcp/<TOKEN>` with SHA-256 constant-time comparison and zero-leakage `/health` (`{"status":"ok"}`).
-- **Loopback Binding & Multi-Node Identity**: `-host` (`HOST=127.0.0.1`) keeps the origin private behind Cloudflare Tunnel; `-name` (`SERVER_NAME`) identifies each node in `initialize` and `system_status` (alongside `hostname`).
-- **Reliable Remote Transport**: Both Streamable HTTP (with 30s heartbeat) and legacy SSE, authenticated `HEAD` fast-path, `WithRecovery()`, MCP tool annotations, and structured `outputSchema` across all 7 tools.
-- **Safe File & Command Tools**: `os.Root` workspace confinement for `read_file` (with optional `start_line`/`end_line`), `write_file`, and sorted `list_dir`; `execute_command` with tree cancellation, bounded 4MB stream capture, `cmd /d /c` & optional `powershell` on Windows.
+### Highlights
+- **Cloudflare Native**:
+  - `CFmcp --quick-tunnel` — instant `*.trycloudflare.com` trial tunnel in 30 seconds.
+  - `CFmcp cf-setup` — automated Tunnel ingress merge + proxied DNS CNAME via Cloudflare API v4 (`--dry-run` supported, zero SDK deps).
+  - **Cloudflare Access JWT** — stdlib-only RSA/ECDSA JWKS verification (`CF-Access-Jwt-Assertion` / `CF_Authorization`) with optional or required enforcement.
+  - `CFmcp tunnel status` — probes local `cloudflared` `/ready` & HA connections; logs/audit record verified `CF-Ray` and Access identity.
+- **Built for Remote Reliability**: Streamable HTTP (30s heartbeat) + legacy SSE, `HEAD` probe fast-path, `WithRecovery()`, async background tasks (`start_task`/`task_status`/`stop_task`) that bypass Cloudflare's 100s timeout, and Windows GB18030→UTF-8 auto-decoding.
+- **Practical Security Without 2FA Friction**: `--mode readonly | workspace | full`, optional `READONLY_TOKEN` RBAC, `ALLOW_COMMANDS` / `DENY_PATTERNS`, redacted JSONL audit logs, `os.Root` workspace confinement, and SHA-256 constant-time token comparison.
+- **Declarative Tool Recipes (`tools.yaml`)**: Expose validated, safe custom MCP tools without granting raw shell access.
 
 ### Quick Start
 ```bash
-git clone https://github.com/Syntheticlight/CFmcp.git
-cd CFmcp
-cp .env.example .env   # set AUTH_TOKEN, HOST, PORT, SERVER_NAME
-make build
-chmod +x scripts/daemon.sh
-./scripts/daemon.sh start
+# Install (SHA-256 verified)
+curl -fsSL https://raw.githubusercontent.com/Syntheticlight/CFmcp/main/scripts/install.sh | sh
+
+# Generate .env + random AUTH_TOKEN
+CFmcp init --domain mcp.example.com
+
+# Try instantly without a domain
+CFmcp --quick-tunnel
+
+# Or configure a permanent Cloudflare Tunnel route + DNS CNAME
+export CF_API_TOKEN="..."
+CFmcp cf-setup --hostname mcp.example.com --service http://127.0.0.1:2232
+
+# Install auto-start service (systemd / runit / launchd / Windows Task Scheduler)
+CFmcp service install
 ```
 
 ### License
