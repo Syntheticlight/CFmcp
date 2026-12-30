@@ -124,7 +124,7 @@ func RegisterSysInfoTool(s *server.MCPServer, serverName string, opts ...Runtime
 		sb.WriteString(fmt.Sprintf("Latest Release:  %s\n", info.LatestVersion))
 		if info.HasUpdate {
 			sb.WriteString(fmt.Sprintf("Status: New CFmcp version available!\nRelease URL: %s\n", info.ReleaseURL))
-			sb.WriteString("To update on Linux/Termux, run: ./scripts/daemon.sh update\n")
+			sb.WriteString("To update on Linux/macOS, run: ./scripts/daemon.sh update (or re-run scripts/install.sh / scripts/install.ps1)\n")
 		} else {
 			sb.WriteString("Status: You are running the latest CFmcp version.\n")
 		}

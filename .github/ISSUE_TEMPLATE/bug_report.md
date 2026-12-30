@@ -11,7 +11,7 @@ labels: bug
 ## Environment / 环境信息
 
 - **CFmcp version**: (output of `CFmcp version`)
-- **OS / Arch**: (e.g. Windows amd64, Linux amd64, Termux android-arm64, macOS arm64)
+- **OS / Arch**: (e.g. Linux amd64/arm64, Windows amd64, macOS arm64, Docker)
 - **Client**: (e.g. Gemini Connected Apps, ChatGPT Web, Claude, Cursor)
 - **Tunnel mode**: (e.g. `--quick-tunnel`, named Cloudflare Tunnel, Cloudflare Access JWT)
 

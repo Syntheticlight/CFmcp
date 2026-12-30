@@ -2,7 +2,7 @@
 
 # ==============================================================================
 # CFmcp Background Daemon & Cloudflare Tunnel Supervisor
-# Supports: Linux VPS, Android Termux (ARM64), Raspberry Pi
+# Supports: Linux Servers / VPS, macOS, ARM devices (Raspberry Pi / Termux)
 # ==============================================================================
 
 set -e
@@ -40,12 +40,16 @@ mkdir -p "${WORKSPACE_PATH}"
 
 BINARY="${ROOT_DIR}/build/CFmcp"
 if [ ! -f "${BINARY}" ]; then
-    if [ -f "${ROOT_DIR}/build/CFmcp-android-arm64" ]; then
-        BINARY="${ROOT_DIR}/build/CFmcp-android-arm64"
+    if [ -f "${ROOT_DIR}/build/CFmcp-linux-amd64" ]; then
+        BINARY="${ROOT_DIR}/build/CFmcp-linux-amd64"
     elif [ -f "${ROOT_DIR}/build/CFmcp-linux-arm64" ]; then
         BINARY="${ROOT_DIR}/build/CFmcp-linux-arm64"
-    elif [ -f "${ROOT_DIR}/build/CFmcp-linux-amd64" ]; then
-        BINARY="${ROOT_DIR}/build/CFmcp-linux-amd64"
+    elif [ -f "${ROOT_DIR}/build/CFmcp-darwin-arm64" ]; then
+        BINARY="${ROOT_DIR}/build/CFmcp-darwin-arm64"
+    elif [ -f "${ROOT_DIR}/build/CFmcp-darwin-amd64" ]; then
+        BINARY="${ROOT_DIR}/build/CFmcp-darwin-amd64"
+    elif [ -f "${ROOT_DIR}/build/CFmcp-android-arm64" ]; then
+        BINARY="${ROOT_DIR}/build/CFmcp-android-arm64"
     fi
 fi
 

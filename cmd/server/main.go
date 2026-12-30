@@ -68,7 +68,7 @@ Usage:
   CFmcp init [flags]         Generate .env with a high-entropy token and client setup hints
   CFmcp cf-setup [flags]     Configure Cloudflare Tunnel ingress + proxied DNS CNAME via API
   CFmcp tunnel <quick|status> Manage temporary Quick Tunnel or probe local cloudflared
-  CFmcp service <install|uninstall|status>  Manage auto-start service (systemd/runit/launchd/Windows)
+  CFmcp service <install|uninstall|status>  Manage auto-start service (systemd/Windows/launchd/runit)
   CFmcp version              Print version and platform
 `, updater.CurrentVersion)
 }

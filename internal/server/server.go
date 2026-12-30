@@ -89,7 +89,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	mcpSrv := server.NewMCPServer(
 		serverName,
 		version,
-		server.WithDescription("Lightweight, high-security remote MCP server for Cloudflare Tunnel and edge devices"),
+		server.WithDescription("Lightweight remote MCP server for Linux, Windows, macOS, and Docker via Cloudflare Tunnel"),
 		server.WithToolCapabilities(true),
 		server.WithRecovery(),
 		server.WithOutputSchemaValidation(),

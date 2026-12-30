@@ -5,9 +5,9 @@
 [![Go](https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go&logoColor=white)](go.mod)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-> **10 MB 单文件 Go 服务，原生深度联动 Cloudflare Tunnel & Zero Trust，30 秒让 Gemini / ChatGPT / Claude 远程安全接管你的 Linux VPS、Windows 主机、macOS 与边缘设备。**
+> **10 MB 单文件 Go 服务，原生深度联动 Cloudflare Tunnel & Zero Trust，30 秒让 Gemini / ChatGPT / Claude 远程安全接管你的 Linux 服务器、Windows 电脑、macOS 与 Docker 主机。**
 >
-> **Single ~10 MB Go binary native to Cloudflare Tunnel & Zero Trust — connect Gemini, ChatGPT, or Claude to your Linux, Windows, macOS, or edge devices in 30 seconds.**
+> **Single ~10 MB Go binary native to Cloudflare Tunnel & Zero Trust — connect Gemini, ChatGPT, or Claude to your Linux servers, Windows PCs, macOS, or Docker hosts in 30 seconds.**
 
 [中文文档](#中文文档) | [English Documentation](#english-documentation)
 
@@ -28,6 +28,16 @@ flowchart LR
 <a name="中文文档"></a>
 ## 中文文档
 
+### 支持平台（按常用热度排序）
+
+| 优先级 | 平台 | 架构 / 形式 | 自启 / 运行方式 | 说明 |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | **Linux 服务器 / VPS / 云主机** | `linux/amd64`、`linux/arm64` | `systemd` | 主力推荐，低内存长期稳定驻留 |
+| 2 | **Windows 桌面 / 主力机 / 服务器** | `windows/amd64` | 计划任务 | 中文零乱码（GB18030→UTF-8）、支持 PowerShell |
+| 3 | **macOS（Apple Silicon / Intel）** | `darwin/arm64`、`darwin/amd64` | `launchd` | 原生单文件免运行时 |
+| 4 | **Docker / NAS 容器环境** | Docker Compose | `cloudflared` sidecar | 一键容器编排，与宿主机隔离 |
+| 5 | **树莓派 / ARM 迷你主机 / Android Termux** | `linux/arm64`、`android/arm64` | `systemd` / `runit` | 轻量补充支持 |
+
 ### 为什么选择 CFmcp？
 
 - **极致轻量，零运行时依赖**：Go 静态单文件，常驻内存 ~10–15 MB，告别 Node.js / Python 上百 MB 的负担。
@@ -42,7 +52,7 @@ flowchart LR
   - 可选独立 `READONLY_TOKEN`（`full` 模式下也只允许调用只读工具）
   - 可选 `ALLOW_COMMANDS` / `DENY_PATTERNS` 命令策略 + 脱敏 JSONL 审计日志（绝不记录命令参数、文件内容与令牌）
   - `os.Root` 工作区硬隔离，防软链接逃逸与竞态
-- **开箱即用**：`CFmcp init` 生成 `.env` 与高熵令牌，`CFmcp service install` 自动注册开机自启（`systemd` / `runit` / `launchd` / Windows 计划任务）；Windows 下自动将 GBK/GB18030 中文输出转码为 UTF-8，且 `cmd.exe /d /c` 禁用 AutoRun、支持 `shell="powershell"`。
+- **开箱即用**：`CFmcp init` 生成 `.env` 与高熵令牌，`CFmcp service install` 自动注册开机自启（`systemd` / Windows 计划任务 / `launchd`，另兼容 `runit`）；Windows 下自动将 GBK/GB18030 中文输出转码为 UTF-8，且 `cmd.exe /d /c` 禁用 AutoRun、支持 `shell="powershell"`。
 
 ---
 
@@ -62,10 +72,11 @@ flowchart LR
 
 #### 1. 一行安装（自动校验 SHA-256）
 
-**Linux / macOS / Termux：**
+**Linux / macOS：**
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Syntheticlight/CFmcp/main/scripts/install.sh | sh
 ```
+> 补充：Android Termux 用户同样可直接执行上述 `install.sh` 脚本。
 
 **Windows PowerShell：**
 ```powershell
@@ -95,7 +106,7 @@ CFmcp cf-setup --hostname mcp.example.com --service http://127.0.0.1:2232
 #### 4. 注册开机自启
 ```bash
 CFmcp service install --dry-run   # 预览
-CFmcp service install           # Linux systemd / Termux runit / macOS launchd / Windows 计划任务
+CFmcp service install           # 自动适配 Linux systemd / Windows 计划任务 / macOS launchd（另兼容 runit）
 ```
 
 #### 5. Docker Compose 一键运行（含 `cloudflared` sidecar）
@@ -150,6 +161,16 @@ docker compose up -d
 
 `CFmcp` is an ultra-lightweight (~10–15 MB RAM), single-binary Go remote **Model Context Protocol (MCP)** server engineered natively for **Cloudflare Tunnel**, **Cloudflare Access Zero Trust**, **Gemini Connected Apps**, **ChatGPT Web**, and **Claude**.
 
+### Supported Platforms (By Popularity)
+
+| Rank | Platform | Arch / Format | Auto-start | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | **Linux Servers / VPS / Cloud Hosts** | `linux/amd64`, `linux/arm64` | `systemd` | Primary target, minimal RAM footprint |
+| 2 | **Windows Desktop / Server** | `windows/amd64` | Task Scheduler | UTF-8 GB18030 auto-decode & PowerShell support |
+| 3 | **macOS (Apple Silicon / Intel)** | `darwin/arm64`, `darwin/amd64` | `launchd` | Single static binary, zero runtime deps |
+| 4 | **Docker / NAS** | Docker Compose | `cloudflared` sidecar | One-command isolated container stack |
+| 5 | **Raspberry Pi / ARM Mini-PCs / Android Termux** | `linux/arm64`, `android/arm64` | `systemd` / `runit` | Optional lightweight edge support |
+
 ### Highlights
 - **Cloudflare Native**:
   - `CFmcp --quick-tunnel` — instant `*.trycloudflare.com` trial tunnel in 30 seconds.
@@ -185,7 +206,7 @@ CFmcp --quick-tunnel
 export CF_API_TOKEN="..."
 CFmcp cf-setup --hostname mcp.example.com --service http://127.0.0.1:2232
 
-# Install auto-start service (systemd / runit / launchd / Windows Task Scheduler)
+# Install auto-start service (Linux systemd / Windows Task Scheduler / macOS launchd)
 CFmcp service install
 ```
 
