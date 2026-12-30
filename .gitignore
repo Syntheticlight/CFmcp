@@ -2,17 +2,12 @@
 build/
 bin/
 *.exe
-2cfa-mcp
-2cfa-mcp-linux-arm64
-2cfa-mcp-linux-amd64
-qnmcp
-qnmcp-linux-arm64
-qnmcp-linux-amd64
+CFmcp
+CFmcp-*
 
 # Logs
 *.log
-2cfa-mcp.log
-qnmcp.log
+CFmcp.log
 
 # Local environment files
 .env

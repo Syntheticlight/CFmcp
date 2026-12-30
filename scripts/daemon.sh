@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 
 # ==============================================================================
-# 2cfa-mcp Background Daemon & Cloudflare Tunnel Supervisor
-# Supports: Linux VPS, Android Termux (ARM64), Raspberry Pi
+# CFmcp Background Daemon & Cloudflare Tunnel Supervisor
+# Supports: Linux Servers / VPS, macOS, ARM devices (Raspberry Pi / Termux)
 # ==============================================================================
 
 set -e
@@ -21,26 +21,35 @@ load_env() {
 
 load_env
 
+HOST="${HOST:-}"
 PORT="${PORT:-2232}"
+SERVER_NAME="${SERVER_NAME:-CFmcp}"
 AUTH_TOKEN="${AUTH_TOKEN:-}"
+READONLY_TOKEN="${READONLY_TOKEN:-}"
+CF_ACCESS_TEAM_DOMAIN="${CF_ACCESS_TEAM_DOMAIN:-}"
+CF_ACCESS_AUD="${CF_ACCESS_AUD:-}"
 WORKSPACE_PATH="${WORKSPACE_PATH:-${ROOT_DIR}/workspace}"
 EXEC_TIMEOUT="${EXEC_TIMEOUT:-120}"
 
-if [ -z "${AUTH_TOKEN}" ]; then
-    echo "[ERROR] AUTH_TOKEN is not set! Please set AUTH_TOKEN in .env or environment."
+if [ -z "${AUTH_TOKEN}" ] && [ -z "${READONLY_TOKEN}" ] && { [ -z "${CF_ACCESS_TEAM_DOMAIN}" ] || [ -z "${CF_ACCESS_AUD}" ]; }; then
+    echo "[ERROR] Configure AUTH_TOKEN, READONLY_TOKEN, or Cloudflare Access (CF_ACCESS_TEAM_DOMAIN + CF_ACCESS_AUD) in .env or environment."
     exit 1
 fi
 
 mkdir -p "${WORKSPACE_PATH}"
 
-BINARY="${ROOT_DIR}/build/2cfa-mcp"
+BINARY="${ROOT_DIR}/build/CFmcp"
 if [ ! -f "${BINARY}" ]; then
-    if [ -f "${ROOT_DIR}/build/2cfa-mcp-android-arm64" ]; then
-        BINARY="${ROOT_DIR}/build/2cfa-mcp-android-arm64"
-    elif [ -f "${ROOT_DIR}/build/2cfa-mcp-linux-arm64" ]; then
-        BINARY="${ROOT_DIR}/build/2cfa-mcp-linux-arm64"
-    elif [ -f "${ROOT_DIR}/build/2cfa-mcp-linux-amd64" ]; then
-        BINARY="${ROOT_DIR}/build/2cfa-mcp-linux-amd64"
+    if [ -f "${ROOT_DIR}/build/CFmcp-linux-amd64" ]; then
+        BINARY="${ROOT_DIR}/build/CFmcp-linux-amd64"
+    elif [ -f "${ROOT_DIR}/build/CFmcp-linux-arm64" ]; then
+        BINARY="${ROOT_DIR}/build/CFmcp-linux-arm64"
+    elif [ -f "${ROOT_DIR}/build/CFmcp-darwin-arm64" ]; then
+        BINARY="${ROOT_DIR}/build/CFmcp-darwin-arm64"
+    elif [ -f "${ROOT_DIR}/build/CFmcp-darwin-amd64" ]; then
+        BINARY="${ROOT_DIR}/build/CFmcp-darwin-amd64"
+    elif [ -f "${ROOT_DIR}/build/CFmcp-android-arm64" ]; then
+        BINARY="${ROOT_DIR}/build/CFmcp-android-arm64"
     fi
 fi
 
@@ -58,9 +67,9 @@ elif [ -d "/data/data/com.termux/files/usr/bin" ]; then
     export PATH="/data/data/com.termux/files/usr/bin:${PATH}"
 fi
 
-LOG_FILE="${ROOT_DIR}/2cfa-mcp.log"
-PID_FILE="${ROOT_DIR}/2cfa-mcp.pid"
-SERVER_PID_FILE="${ROOT_DIR}/2cfa-mcp.server.pid"
+LOG_FILE="${ROOT_DIR}/CFmcp.log"
+PID_FILE="${ROOT_DIR}/CFmcp.pid"
+SERVER_PID_FILE="${ROOT_DIR}/CFmcp.server.pid"
 MAX_LOG_BYTES="${MAX_LOG_BYTES:-10485760}" # 10 MiB, keep one rotated copy
 
 pid_matches() {
@@ -69,7 +78,6 @@ pid_matches() {
     [ -n "${pid}" ] || return 1
     kill -0 "${pid}" 2>/dev/null || return 1
 
-    # Guard against stale PID-file reuse when ps can expose command arguments.
     if command -v ps >/dev/null 2>&1; then
         local args
         args=$(ps -p "${pid}" -o args= 2>/dev/null || true)
@@ -97,7 +105,7 @@ start_supervisor_loop() {
 
     cleanup_supervisor() {
         trap - INT TERM EXIT
-        if [ -n "${SERVER_PID}" ] && pid_matches "${SERVER_PID}" "2cfa-mcp"; then
+        if [ -n "${SERVER_PID}" ] && pid_matches "${SERVER_PID}" "CFmcp"; then
             kill "${SERVER_PID}" 2>/dev/null || true
             wait "${SERVER_PID}" 2>/dev/null || true
         fi
@@ -117,20 +125,19 @@ start_supervisor_loop() {
     fi
 
     while true; do
-        # Dynamically reload .env on every restart iteration so 2FA changes take effect immediately.
-        # Secrets stay in the environment/.env and are never placed in argv.
         load_env
-        echo "[INFO] Starting 2cfa-mcp server instance at $(date)..." >> "${LOG_FILE}"
+        echo "[INFO] Starting ${SERVER_NAME:-CFmcp} server instance at $(date)..." >> "${LOG_FILE}"
 
         rotate_log_if_needed
         "${BINARY}" \
+            -host="${HOST:-}" \
             -port="${PORT:-2232}" \
+            -name="${SERVER_NAME:-CFmcp}" \
             -workspace="${WORKSPACE_PATH:-${ROOT_DIR}/workspace}" \
             -timeout="${EXEC_TIMEOUT:-120}" >> "${LOG_FILE}" 2>&1 &
         SERVER_PID=$!
         echo "${SERVER_PID}" > "${SERVER_PID_FILE}"
 
-        # Keep long-running installations from growing a single log forever.
         while kill -0 "${SERVER_PID}" 2>/dev/null; do
             sleep 60
             rotate_log_if_needed
@@ -152,15 +159,16 @@ case "$1" in
         if [ -f "${PID_FILE}" ]; then
             OLD_PID=$(cat "${PID_FILE}" 2>/dev/null || true)
             if [ -n "${OLD_PID}" ] && kill -0 "${OLD_PID}" 2>/dev/null; then
-                echo "[INFO] 2cfa-mcp daemon supervisor is already running (PID: ${OLD_PID})."
+                echo "[INFO] CFmcp daemon supervisor is already running (PID: ${OLD_PID})."
                 exit 0
             fi
         fi
 
         echo "=========================================================================="
-        echo " Starting 2cfa-mcp Daemon Supervisor"
+        echo " Starting CFmcp Daemon Supervisor"
+        echo " Name:      ${SERVER_NAME}"
         echo " Binary:    ${BINARY}"
-        echo " Port:      ${PORT}"
+        echo " Listen:    ${HOST}:${PORT}"
         echo " Workspace: ${WORKSPACE_PATH}"
         echo " Logs:      ${LOG_FILE}"
         echo "=========================================================================="
@@ -168,14 +176,13 @@ case "$1" in
         nohup "${BASH_SOURCE[0]}" run-supervisor >/dev/null 2>&1 &
         SPID=$!
         echo "${SPID}" > "${PID_FILE}"
-        echo "[SUCCESS] 2cfa-mcp daemon started in background (Supervisor PID: ${SPID})."
+        echo "[SUCCESS] CFmcp daemon started in background (Supervisor PID: ${SPID})."
         ;;
     stop)
         if [ -f "${PID_FILE}" ]; then
             SPID=$(cat "${PID_FILE}" 2>/dev/null || true)
             if pid_matches "${SPID}" "daemon.sh run-supervisor"; then
                 kill "${SPID}" 2>/dev/null || true
-                # Give the supervisor trap a moment to terminate its exact child.
                 for _ in 1 2 3 4 5 6 7 8 9 10; do
                     kill -0 "${SPID}" 2>/dev/null || break
                     sleep 0.2
@@ -184,11 +191,9 @@ case "$1" in
             rm -f "${PID_FILE}"
         fi
 
-        # Fallback for a stale/missing supervisor PID file: terminate only the
-        # exact server PID recorded by the supervisor, never a broad pkill.
         if [ -f "${SERVER_PID_FILE}" ]; then
             SERVER_PID=$(cat "${SERVER_PID_FILE}" 2>/dev/null || true)
-            if pid_matches "${SERVER_PID}" "2cfa-mcp"; then
+            if pid_matches "${SERVER_PID}" "CFmcp"; then
                 kill "${SERVER_PID}" 2>/dev/null || true
             fi
             rm -f "${SERVER_PID_FILE}"
@@ -198,7 +203,7 @@ case "$1" in
             echo "[INFO] Releasing Termux wake-lock..."
             termux-wake-unlock 2>/dev/null || true
         fi
-        echo "[SUCCESS] 2cfa-mcp daemon stopped."
+        echo "[SUCCESS] CFmcp daemon stopped."
         ;;
     status)
         IS_RUNNING=false
@@ -206,20 +211,20 @@ case "$1" in
             SPID=$(cat "${PID_FILE}" 2>/dev/null || true)
             if pid_matches "${SPID}" "daemon.sh run-supervisor"; then
                 IS_RUNNING=true
-                echo "[STATUS] 2cfa-mcp Supervisor is RUNNING (PID: ${SPID})"
+                echo "[STATUS] CFmcp Supervisor is RUNNING (PID: ${SPID})"
             fi
         fi
 
         if [ -f "${SERVER_PID_FILE}" ]; then
             SERVER_PID=$(cat "${SERVER_PID_FILE}" 2>/dev/null || true)
-            if pid_matches "${SERVER_PID}" "2cfa-mcp"; then
+            if pid_matches "${SERVER_PID}" "CFmcp"; then
                 IS_RUNNING=true
-                echo "[STATUS] 2cfa-mcp Server is RUNNING (PID: ${SERVER_PID})"
+                echo "[STATUS] CFmcp Server is RUNNING (PID: ${SERVER_PID})"
             fi
         fi
 
         if [ "${IS_RUNNING}" = false ]; then
-            echo "[STATUS] 2cfa-mcp is STOPPED"
+            echo "[STATUS] CFmcp is STOPPED"
         fi
         ;;
     cloudflared)
@@ -228,26 +233,29 @@ case "$1" in
             exit 1
         fi
         echo "[INFO] Launching Cloudflare Quick Tunnel for port ${PORT}..."
-        cloudflared tunnel --url "http://localhost:${PORT}"
+        cloudflared tunnel --url "http://127.0.0.1:${PORT}"
         ;;
     update)
         echo "=========================================================================="
-        echo " 2cfa-mcp Safe Open-Source Updater"
+        echo " CFmcp Safe Open-Source Updater"
         echo "=========================================================================="
         ARCH=""
         if [ -n "${PREFIX}" ] || [ -d "/data/data/com.termux/files/usr/bin" ]; then
             ARCH="android-arm64"
         else
+            UNAME_S=$(uname -s | tr '[:upper:]' '[:lower:]')
             UNAME_M=$(uname -m)
-            case "${UNAME_M}" in
-                x86_64|amd64) ARCH="linux-amd64" ;;
-                aarch64|arm64) ARCH="linux-arm64" ;;
-                *) echo "[ERROR] Unsupported architecture: ${UNAME_M}"; exit 1 ;;
+            case "${UNAME_S}/${UNAME_M}" in
+                linux/x86_64|linux/amd64)   ARCH="linux-amd64" ;;
+                linux/aarch64|linux/arm64)  ARCH="linux-arm64" ;;
+                darwin/x86_64|darwin/amd64) ARCH="darwin-amd64" ;;
+                darwin/arm64)               ARCH="darwin-arm64" ;;
+                *) echo "[ERROR] Unsupported platform: ${UNAME_S}/${UNAME_M}"; exit 1 ;;
             esac
         fi
 
-        TARGET_ASSET="2cfa-mcp-${ARCH}"
-        DOWNLOAD_URL="https://github.com/Syntheticlight/2cfa-mcp/releases/latest/download/${TARGET_ASSET}"
+        TARGET_ASSET="CFmcp-${ARCH}"
+        DOWNLOAD_URL="https://github.com/Syntheticlight/CFmcp/releases/latest/download/${TARGET_ASSET}"
         TMP_FILE="${ROOT_DIR}/build/${TARGET_ASSET}.tmp"
 
         echo "[INFO] Platform/Architecture: ${ARCH}"
@@ -267,7 +275,7 @@ case "$1" in
             exit 1
         fi
 
-        CHECKSUM_URL="https://github.com/Syntheticlight/2cfa-mcp/releases/latest/download/SHA256SUMS"
+        CHECKSUM_URL="https://github.com/Syntheticlight/CFmcp/releases/latest/download/SHA256SUMS"
         CHECKSUM_FILE="${ROOT_DIR}/build/SHA256SUMS.tmp"
         if ! curl -sSL -f -o "${CHECKSUM_FILE}" "${CHECKSUM_URL}"; then
             echo "[ERROR] Release checksum manifest is missing. Refusing unverified update."
@@ -303,8 +311,8 @@ case "$1" in
         mv -f "${TMP_FILE}" "${BINARY}"
         echo "[SUCCESS] Updated ${BINARY} successfully (SHA-256 verified)."
 
-        if pgrep -f "2cfa-mcp" >/dev/null || [ -f "${PID_FILE}" ]; then
-            echo "[INFO] Restarting 2cfa-mcp daemon..."
+        if pgrep -f "CFmcp" >/dev/null || [ -f "${PID_FILE}" ]; then
+            echo "[INFO] Restarting CFmcp daemon..."
             $0 stop
             sleep 1
             $0 start

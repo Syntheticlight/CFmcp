@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Syntheticlight/2cfa-mcp/internal/gate"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 )
@@ -32,7 +31,7 @@ func TestFileToolsRejectSymlinkEscapes(t *testing.T) {
 		}
 	}
 	s := server.NewMCPServer("test", "1")
-	RegisterFileTools(s, workspace, gate.NewManager(gate.Config{}))
+	RegisterFileTools(s, workspace)
 	for _, tc := range []struct{ tool, path string }{
 		{"read_file", "existing"}, {"write_file", "existing"},
 		{"write_file", "dangling"}, {"write_file", "directory/new/sub/file.txt"},
@@ -63,7 +62,7 @@ func TestCommandTimeoutReturnsStructuredPartialOutput(t *testing.T) {
 		command = "echo partial & ping -n 11 127.0.0.1 >nul"
 	}
 	s := server.NewMCPServer("test", "1")
-	RegisterCommandTool(s, t.TempDir(), time.Second, gate.NewManager(gate.Config{}))
+	RegisterCommandTool(s, t.TempDir(), time.Second)
 	req := mcp.CallToolRequest{}
 	req.Params.Arguments = map[string]any{"command": command}
 	res, err := s.GetTool("execute_command").Handler(context.Background(), req)
@@ -73,30 +72,5 @@ func TestCommandTimeoutReturnsStructuredPartialOutput(t *testing.T) {
 	out, ok := res.StructuredContent.(CommandOutput)
 	if !ok || !out.TimedOut || out.Success || !strings.Contains(out.Stdout, "partial") {
 		t.Fatalf("missing structured timeout/partial output: %#v", res.StructuredContent)
-	}
-}
-
-func TestUnlockRejectsInvalidDurations(t *testing.T) {
-	s := server.NewMCPServer("test", "1")
-	secret := "JBSWY3DPEHPK3PXP"
-	RegisterGateTools(s, gate.NewManager(gate.Config{Enabled: true, TOTPSecret: secret}))
-	code, err := gate.GenerateCurrentTOTP(secret, time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, value := range []float64{-1, 0.5, 525601, 1e30} {
-		req := mcp.CallToolRequest{}
-		req.Params.Arguments = map[string]any{"code": code, "duration_minutes": value}
-		res, err := s.GetTool("unlock_gate").Handler(context.Background(), req)
-		if err != nil || !res.IsError || !strings.Contains(res.Content[0].(mcp.TextContent).Text, "duration_minutes") {
-			t.Fatalf("invalid duration %v accepted or consumed code: %v, %+v", value, err, res)
-		}
-	}
-	// Rejected arguments must not consume the valid TOTP.
-	req := mcp.CallToolRequest{}
-	req.Params.Arguments = map[string]any{"code": code, "duration_minutes": 1}
-	res, err := s.GetTool("unlock_gate").Handler(context.Background(), req)
-	if err != nil || res.IsError {
-		t.Fatalf("valid timed lease failed: %v, %+v", err, res)
 	}
 }

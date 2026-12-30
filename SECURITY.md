@@ -8,7 +8,7 @@ Older releases may not receive backported fixes.
 
 ## Reporting a vulnerability
 
-Please **do not open a public GitHub issue** for a vulnerability that could expose authentication tokens, bypass 2FA, execute commands without authorization, escape file restrictions, or otherwise compromise a user's system.
+Please **do not open a public GitHub issue** for a vulnerability that could expose authentication tokens, execute commands without authorization, escape file restrictions, or otherwise compromise a user's system.
 
 Preferred reporting method:
 

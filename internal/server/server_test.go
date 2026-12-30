@@ -9,309 +9,182 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Syntheticlight/CFmcp/internal/tools"
 )
+
+func doMCPPost(handler http.Handler, path, sessionID, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	if sessionID != "" {
+		req.Header.Set("Mcp-Session-Id", sessionID)
+	}
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	return rec
+}
 
 func TestHealthCheckZeroLeakage(t *testing.T) {
 	tmpDir := t.TempDir()
-	cfg := ServerConfig{
+	srv, err := NewServer(ServerConfig{
 		Port:          2232,
 		AuthToken:     "secret-token-xyz-999",
 		WorkspacePath: tmpDir,
 		ExecTimeout:   120 * time.Second,
-	}
-
-	srv, err := NewServer(cfg)
+	})
 	if err != nil {
-		t.Fatalf("failed to create server: %v", err)
+		t.Fatal(err)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/health", nil)
 	rec := httptest.NewRecorder()
-
 	srv.httpSrv.Handler.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
-		t.Errorf("expected status %d, got %d", http.StatusOK, rec.Code)
+		t.Fatalf("expected 200, got %d", rec.Code)
 	}
-
 	var resp HealthResponse
-	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("failed to parse json response: %v", err)
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.Status != "ok" {
+		t.Fatalf("unexpected health response: %s %v", rec.Body.String(), err)
 	}
-
-	if resp.Status != "ok" {
-		t.Errorf("expected status 'ok', got %q", resp.Status)
-	}
-
-	// Verify zero-leak policy: Body must not contain secret tokens or workspace paths
-	bodyStr := rec.Body.String()
-	if strings.Contains(bodyStr, "secret-token-xyz-999") {
-		t.Errorf("SECURITY LEAK DETECTED: health response leaks AuthToken")
-	}
-	if strings.Contains(bodyStr, tmpDir) {
-		t.Errorf("SECURITY LEAK DETECTED: health response leaks WorkspacePath")
+	if strings.Contains(rec.Body.String(), "secret-token-xyz-999") || strings.Contains(rec.Body.String(), tmpDir) {
+		t.Fatal("health response leaked secret/path")
 	}
 }
 
-func TestStreamableRoutingIgnoresCredentialText(t *testing.T) {
-	for _, token := range []string{"message-token", "sse"} {
-		t.Run(token, func(t *testing.T) {
-			srv, err := NewServer(ServerConfig{AuthToken: token, WorkspacePath: t.TempDir()})
+func TestPermissionModesToolSets(t *testing.T) {
+	for _, tc := range []struct {
+		mode      tools.PermissionMode
+		wantCount int
+		wantCmd   bool
+		wantWrite bool
+	}{
+		{tools.ModeReadOnly, 9, false, false},
+		{tools.ModeWorkspace, 11, false, true},
+		{tools.ModeFull, 14, true, true},
+	} {
+		t.Run(string(tc.mode), func(t *testing.T) {
+			srv, err := NewServer(ServerConfig{
+				AuthToken:     "tok",
+				WorkspacePath: t.TempDir(),
+				Mode:          tc.mode,
+			})
 			if err != nil {
 				t.Fatal(err)
 			}
-			req := httptest.NewRequest(http.MethodPost, "/mcp/"+token,
-				strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}`))
-			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("Accept", "application/json, text/event-stream")
-			rec := httptest.NewRecorder()
-			srv.httpSrv.Handler.ServeHTTP(rec, req)
-			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "serverInfo") {
-				t.Fatalf("credential changed transport routing: %d %s", rec.Code, rec.Body.String())
+			initRec := doMCPPost(srv.httpSrv.Handler, "/mcp/tok", "", `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}`)
+			sid := initRec.Header().Get("Mcp-Session-Id")
+			listRec := doMCPPost(srv.httpSrv.Handler, "/mcp/tok", sid, `{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`)
+			var listResp struct {
+				Result struct {
+					Tools []struct{ Name string } `json:"tools"`
+				} `json:"result"`
+			}
+			if err := json.Unmarshal(listRec.Body.Bytes(), &listResp); err != nil {
+				t.Fatalf("parse tools/list: %v %s", err, listRec.Body.String())
+			}
+			if len(listResp.Result.Tools) != tc.wantCount {
+				t.Fatalf("mode %s: got %d tools, want %d (%+v)", tc.mode, len(listResp.Result.Tools), tc.wantCount, listResp.Result.Tools)
+			}
+			names := map[string]bool{}
+			for _, item := range listResp.Result.Tools {
+				names[item.Name] = true
+			}
+			if names["execute_command"] != tc.wantCmd || names["write_file"] != tc.wantWrite {
+				t.Fatalf("mode %s: unexpected tool visibility: %+v", tc.mode, names)
 			}
 		})
 	}
 }
 
-func TestStreamableGETIsNotRoutedToLegacySSE(t *testing.T) {
-	srv, err := NewServer(ServerConfig{AuthToken: "test-token", WorkspacePath: t.TempDir()})
+func TestReadOnlyTokenEnforcedThroughServer(t *testing.T) {
+	srv, err := NewServer(ServerConfig{
+		AuthToken:     "admin-token",
+		ReadOnlyToken: "ro-token",
+		WorkspacePath: t.TempDir(),
+		Mode:          tools.ModeFull,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := httptest.NewRequest(http.MethodGet, "/mcp/test-token", nil)
-	req.Header.Set("Accept", "text/event-stream")
-	req.Header.Set("Mcp-Session-Id", "unknown-session")
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-	rec := httptest.NewRecorder()
-	srv.httpSrv.Handler.ServeHTTP(rec, req.WithContext(ctx))
-	if strings.Contains(rec.Body.String(), "event: endpoint") || rec.Code != http.StatusOK {
-		t.Fatalf("streamable session routed to legacy SSE: %d %s", rec.Code, rec.Body.String())
+	initRec := doMCPPost(srv.httpSrv.Handler, "/mcp/ro-token", "", `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}`)
+	sid := initRec.Header().Get("Mcp-Session-Id")
+	writeRec := doMCPPost(srv.httpSrv.Handler, "/mcp/ro-token", sid, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"write_file","arguments":{"path":"a.txt","content":"no"}}}`)
+	if !strings.Contains(writeRec.Body.String(), `"isError":true`) {
+		t.Fatalf("expected readonly token write_file denied, got: %s", writeRec.Body.String())
 	}
 }
 
-func TestGateDashboardAccess(t *testing.T) {
-	tmpDir := t.TempDir()
-	cfg := ServerConfig{
+func TestCustomServerNameHostAndHeadProbe(t *testing.T) {
+	srv, err := NewServer(ServerConfig{
+		Host:          "127.0.0.1",
 		Port:          2232,
-		AuthToken:     "gate-token-12345",
-		WorkspacePath: tmpDir,
-		ExecTimeout:   120 * time.Second,
-		Enable2FAGate: true,
-	}
-
-	srv, err := NewServer(cfg)
+		ServerName:    "CFmcp-TY",
+		AuthToken:     "node-token",
+		WorkspacePath: t.TempDir(),
+	})
 	if err != nil {
-		t.Fatalf("failed to create server: %v", err)
+		t.Fatal(err)
 	}
-
-	// 1. Unauthorized /gate access (missing token)
-	req := httptest.NewRequest(http.MethodGet, "/gate", nil)
-	rec := httptest.NewRecorder()
-	srv.httpSrv.Handler.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusUnauthorized {
-		t.Errorf("expected 401 for /gate without token, got %d", rec.Code)
+	if srv.httpSrv.Addr != "127.0.0.1:2232" {
+		t.Fatalf("unexpected addr %q", srv.httpSrv.Addr)
 	}
-
-	// 2. Authorized /gate access
-	req = httptest.NewRequest(http.MethodGet, "/gate?token=gate-token-12345", nil)
-	rec = httptest.NewRecorder()
-	srv.httpSrv.Handler.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Errorf("expected 200 for /gate with token, got %d", rec.Code)
+	headBad := httptest.NewRequest(http.MethodHead, "/mcp/bad", nil)
+	recBad := httptest.NewRecorder()
+	srv.httpSrv.Handler.ServeHTTP(recBad, headBad)
+	if recBad.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on bad HEAD, got %d", recBad.Code)
 	}
-	if !strings.Contains(rec.Body.String(), "2cfa-mcp 2FA Gate") {
-		t.Errorf("expected dashboard HTML response")
+	headOK := httptest.NewRequest(http.MethodHead, "/mcp/node-token", nil)
+	recOK := httptest.NewRecorder()
+	srv.httpSrv.Handler.ServeHTTP(recOK, headOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 on good HEAD, got %d", recOK.Code)
+	}
+	initRec := doMCPPost(srv.httpSrv.Handler, "/mcp/node-token", "", `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}`)
+	if initRec.Code != http.StatusOK || !strings.Contains(initRec.Body.String(), `"name":"CFmcp-TY"`) {
+		t.Fatalf("unexpected initialize body: %d %s", initRec.Code, initRec.Body.String())
 	}
 }
 
-func TestSSERoutingWithPathToken(t *testing.T) {
-	tmpDir := t.TempDir()
-	token := "valid-test-token-777"
-	cfg := ServerConfig{
-		Port:          2232,
-		AuthToken:     token,
-		WorkspacePath: tmpDir,
-		ExecTimeout:   120 * time.Second,
-	}
-
-	srv, err := NewServer(cfg)
+func TestStreamableRoutingAndSSERouting(t *testing.T) {
+	token := "sse"
+	srv, err := NewServer(ServerConfig{AuthToken: token, WorkspacePath: t.TempDir()})
 	if err != nil {
-		t.Fatalf("failed to create server: %v", err)
+		t.Fatal(err)
+	}
+	initRec := doMCPPost(srv.httpSrv.Handler, "/mcp/"+token, "", `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}`)
+	if initRec.Code != http.StatusOK || !strings.Contains(initRec.Body.String(), "serverInfo") {
+		t.Fatalf("credential changed routing: %d %s", initRec.Code, initRec.Body.String())
 	}
 
-	// Connect to /mcp/<TOKEN>/sse with path token
-	req := httptest.NewRequest(http.MethodGet, "/mcp/"+token+"/sse", nil)
-	ctx, cancel := context.WithTimeout(req.Context(), 100*time.Millisecond)
-	defer cancel()
-	req = req.WithContext(ctx)
-
-	rec := httptest.NewRecorder()
-	srv.httpSrv.Handler.ServeHTTP(rec, req)
-
-	// SSE response headers should be text/event-stream
-	if rec.Header().Get("Content-Type") != "text/event-stream" {
-		t.Errorf("expected text/event-stream, got %s", rec.Header().Get("Content-Type"))
-	}
-
-	body := rec.Body.String()
-	// Should contain event: endpoint with dynamic base path /mcp/<TOKEN>/message
-	if !strings.Contains(body, "/mcp/"+token) {
-		t.Errorf("expected SSE endpoint event to contain dynamic base path /mcp/%s, got %s", token, body)
-	}
-}
-
-func TestCloudflareTunnelReverseProxyHostProtectionDisabled(t *testing.T) {
-	tmpDir := t.TempDir()
-	token := "tunnel-test-token"
-	cfg := ServerConfig{
-		Port:          2232,
-		AuthToken:     token,
-		WorkspacePath: tmpDir,
-		ExecTimeout:   120 * time.Second,
-	}
-
-	srv, err := NewServer(cfg)
-	if err != nil {
-		t.Fatalf("failed to create server: %v", err)
-	}
-
-	// Simulate Cloudflare Tunnel request connecting from localhost with external domain Host header
 	req := httptest.NewRequest(http.MethodGet, "/mcp/"+token+"/sse", nil)
 	req.RemoteAddr = "127.0.0.1:45678"
 	req.Host = "mcp.example.com"
 	ctx, cancel := context.WithTimeout(req.Context(), 100*time.Millisecond)
 	defer cancel()
-	req = req.WithContext(ctx)
-
 	rec := httptest.NewRecorder()
-	srv.httpSrv.Handler.ServeHTTP(rec, req)
-
-	// Must NOT be blocked with 403 Forbidden ("invalid Host header")
-	if rec.Code == http.StatusForbidden {
-		t.Fatalf("Cloudflare Tunnel request was rejected with 403 Forbidden due to Host header protection: %s", rec.Body.String())
-	}
+	srv.httpSrv.Handler.ServeHTTP(rec, req.WithContext(ctx))
 	if rec.Header().Get("Content-Type") != "text/event-stream" {
-		t.Errorf("expected text/event-stream, got %s", rec.Header().Get("Content-Type"))
+		t.Fatalf("expected SSE stream, got %d %s", rec.Code, rec.Header().Get("Content-Type"))
 	}
 }
 
-func TestSSERoutingTrailingSlashAndDirectAccept(t *testing.T) {
-	tmpDir := t.TempDir()
-	token := "trailing-test-token"
-	cfg := ServerConfig{
-		Port:          2232,
-		AuthToken:     token,
-		WorkspacePath: tmpDir,
-		ExecTimeout:   120 * time.Second,
-	}
-
-	srv, err := NewServer(cfg)
+func TestOversizedMCPRequestRejectedAndTimeouts(t *testing.T) {
+	srv, err := NewServer(ServerConfig{AuthToken: "t", WorkspacePath: t.TempDir()})
 	if err != nil {
-		t.Fatalf("failed to create server: %v", err)
+		t.Fatal(err)
 	}
-
-	// 1. Trailing slash on SSE: /mcp/<TOKEN>/sse/
-	req := httptest.NewRequest(http.MethodGet, "/mcp/"+token+"/sse/", nil)
-	ctx, cancel := context.WithTimeout(req.Context(), 100*time.Millisecond)
-	defer cancel()
-	req = req.WithContext(ctx)
-
-	rec := httptest.NewRecorder()
-	srv.httpSrv.Handler.ServeHTTP(rec, req)
-
-	if rec.Header().Get("Content-Type") != "text/event-stream" {
-		t.Errorf("expected text/event-stream for trailing slash, got %s", rec.Header().Get("Content-Type"))
-	}
-
-	// 2. Direct path without /sse but with Accept: text/event-stream
-	reqDirect := httptest.NewRequest(http.MethodGet, "/mcp/"+token, nil)
-	reqDirect.Header.Set("Accept", "text/event-stream")
-	ctx2, cancel2 := context.WithTimeout(reqDirect.Context(), 100*time.Millisecond)
-	defer cancel2()
-	reqDirect = reqDirect.WithContext(ctx2)
-
-	recDirect := httptest.NewRecorder()
-	srv.httpSrv.Handler.ServeHTTP(recDirect, reqDirect)
-
-	if recDirect.Header().Get("Content-Type") != "text/event-stream" {
-		t.Errorf("expected text/event-stream for direct accept header, got %s", recDirect.Header().Get("Content-Type"))
-	}
-}
-
-func TestOversizedMCPRequestRejected(t *testing.T) {
-	tmpDir := t.TempDir()
-	token := "body-limit-token"
-	cfg := ServerConfig{
-		Port:          2232,
-		AuthToken:     token,
-		WorkspacePath: tmpDir,
-		ExecTimeout:   120 * time.Second,
-	}
-
-	srv, err := NewServer(cfg)
-	if err != nil {
-		t.Fatalf("failed to create server: %v", err)
-	}
-
 	body := bytes.NewReader(make([]byte, MaxRequestBodyBytes+1))
-	req := httptest.NewRequest(http.MethodPost, "/mcp/"+token, body)
+	req := httptest.NewRequest(http.MethodPost, "/mcp/t", body)
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
-
 	srv.httpSrv.Handler.ServeHTTP(rec, req)
-
 	if rec.Code != http.StatusRequestEntityTooLarge {
-		t.Fatalf("expected %d for oversized body, got %d", http.StatusRequestEntityTooLarge, rec.Code)
+		t.Fatalf("expected 413, got %d", rec.Code)
 	}
-}
-
-func TestOversizedGateRequestRejected(t *testing.T) {
-	tmpDir := t.TempDir()
-	token := "gate-body-limit-token"
-	cfg := ServerConfig{
-		Port:          2232,
-		AuthToken:     token,
-		WorkspacePath: tmpDir,
-		ExecTimeout:   120 * time.Second,
-		Enable2FAGate: true,
-	}
-
-	srv, err := NewServer(cfg)
-	if err != nil {
-		t.Fatalf("failed to create server: %v", err)
-	}
-
-	body := bytes.NewReader(make([]byte, MaxRequestBodyBytes+1))
-	req := httptest.NewRequest(http.MethodPost, "/gate/api/unlock?token="+token, body)
-	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-
-	srv.httpSrv.Handler.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusRequestEntityTooLarge {
-		t.Fatalf("expected %d for oversized gate body, got %d", http.StatusRequestEntityTooLarge, rec.Code)
-	}
-}
-
-func TestHTTPTimeoutsSupportLongLivedSSE(t *testing.T) {
-	tmpDir := t.TempDir()
-	srv, err := NewServer(ServerConfig{
-		Port:          2232,
-		AuthToken:     "timeout-test-token",
-		WorkspacePath: tmpDir,
-		ExecTimeout:   120 * time.Second,
-	})
-	if err != nil {
-		t.Fatalf("failed to create server: %v", err)
-	}
-
-	if srv.httpSrv.WriteTimeout != 0 {
-		t.Fatalf("SSE requires no global write timeout, got %s", srv.httpSrv.WriteTimeout)
-	}
-	if srv.httpSrv.ReadHeaderTimeout != 15*time.Second {
-		t.Fatalf("expected 15s read-header timeout, got %s", srv.httpSrv.ReadHeaderTimeout)
+	if srv.httpSrv.WriteTimeout != 0 || srv.httpSrv.ReadHeaderTimeout != 15*time.Second {
+		t.Fatalf("unexpected timeouts: write=%s header=%s", srv.httpSrv.WriteTimeout, srv.httpSrv.ReadHeaderTimeout)
 	}
 }

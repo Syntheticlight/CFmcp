@@ -12,10 +12,10 @@ import (
 )
 
 const (
-	CurrentVersion = "v1.0.12"
+	CurrentVersion = "v2.0.0"
 	RepoOwner      = "Syntheticlight"
-	RepoName       = "2cfa-mcp"
-	GitHubAPIURL   = "https://api.github.com/repos/Syntheticlight/2cfa-mcp/releases/latest"
+	RepoName       = "CFmcp"
+	GitHubAPIURL   = "https://api.github.com/repos/Syntheticlight/CFmcp/releases/latest"
 	CacheTTL       = 6 * time.Hour
 )
 
@@ -34,7 +34,7 @@ type UpdateInfo struct {
 var (
 	checkMu    sync.Mutex // serialize remote checks without blocking cached readers
 	mu         sync.RWMutex
-	cachedInfo UpdateInfo = UpdateInfo{
+	cachedInfo = UpdateInfo{
 		CurrentVersion: CurrentVersion,
 		LatestVersion:  CurrentVersion,
 		HasUpdate:      false,
@@ -87,7 +87,7 @@ func Check(ctx context.Context, force bool) UpdateInfo {
 		return info
 	}
 
-	req.Header.Set("User-Agent", "2cfa-mcp/"+CurrentVersion)
+	req.Header.Set("User-Agent", "CFmcp/"+CurrentVersion)
 	req.Header.Set("Accept", "application/vnd.github.v3+json")
 
 	resp, err := http.DefaultClient.Do(req)
@@ -126,25 +126,41 @@ func Check(ctx context.Context, force bool) UpdateInfo {
 	return info
 }
 
-// StartBackgroundChecker launches a non-blocking background check on startup and periodically.
-func StartBackgroundChecker() {
+// StartBackgroundChecker launches a non-blocking background check on startup
+// and periodically until ctx is cancelled.
+func StartBackgroundChecker(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	go func() {
 		// Initial check after short delay (let server bind port first)
-		time.Sleep(2 * time.Second)
-		info := Check(context.Background(), true)
+		delay := time.NewTimer(2 * time.Second)
+		select {
+		case <-ctx.Done():
+			delay.Stop()
+			return
+		case <-delay.C:
+		}
+
+		info := Check(ctx, true)
 		if info.HasUpdate {
-			log.Printf("[UPDATE] 🚀 A new release %s is available! (Current: %s). Download: %s",
+			log.Printf("[UPDATE] A new release %s is available! (Current: %s). Download: %s",
 				info.LatestVersion, info.CurrentVersion, info.ReleaseURL)
 		}
 
 		// Periodic check every 6 hours
 		ticker := time.NewTicker(CacheTTL)
 		defer ticker.Stop()
-		for range ticker.C {
-			info := Check(context.Background(), false)
-			if info.HasUpdate {
-				log.Printf("[UPDATE] 🚀 A new release %s is available! (Current: %s). Download: %s",
-					info.LatestVersion, info.CurrentVersion, info.ReleaseURL)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				info := Check(ctx, false)
+				if info.HasUpdate {
+					log.Printf("[UPDATE] A new release %s is available! (Current: %s). Download: %s",
+						info.LatestVersion, info.CurrentVersion, info.ReleaseURL)
+				}
 			}
 		}
 	}()
@@ -159,13 +175,19 @@ func IsNewerVersion(current, latest string) bool {
 
 func cleanVersion(v string) string {
 	v = strings.TrimPrefix(strings.TrimSpace(v), "v")
+	if base, _, ok := strings.Cut(v, "+"); ok {
+		v = base
+	}
 	return v
 }
 
 // compareVersions returns -1 if v1 < v2, 1 if v1 > v2, 0 if equal.
 func compareVersions(v1, v2 string) int {
-	parts1 := strings.Split(v1, ".")
-	parts2 := strings.Split(v2, ".")
+	base1, pre1, hasPre1 := strings.Cut(v1, "-")
+	base2, pre2, hasPre2 := strings.Cut(v2, "-")
+
+	parts1 := strings.Split(base1, ".")
+	parts2 := strings.Split(base2, ".")
 
 	maxLen := len(parts1)
 	if len(parts2) > maxLen {
@@ -184,6 +206,20 @@ func compareVersions(v1, v2 string) int {
 			return -1
 		}
 		if n1 > n2 {
+			return 1
+		}
+	}
+
+	switch {
+	case !hasPre1 && hasPre2:
+		return 1
+	case hasPre1 && !hasPre2:
+		return -1
+	case hasPre1 && hasPre2:
+		if pre1 < pre2 {
+			return -1
+		}
+		if pre1 > pre2 {
 			return 1
 		}
 	}
