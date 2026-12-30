@@ -37,12 +37,24 @@ flowchart LR
   - **Cloudflare Access Zero Trust JWT**：纯 Go 标准库校验 `CF-Access-Jwt-Assertion` / `CF_Authorization`（RS/ES 256/384/512 + JWKS 自动缓存与密钥轮换），支持可选或强制模式，甚至可免 URL Token 接入。
   - **`CFmcp tunnel status`**：探测本地 `cloudflared` `/ready` 与 HA 连接数；日志与 JSONL 审计自动记录真实 `CF-Ray`、客户端 IP、国家与 Access 身份。
 - **突破 Cloudflare 100 秒超时**：内置 `start_task` / `task_status` / `list_tasks` / `stop_task` 异步后台任务工具，分页拉取流式输出，长编译/下载再也不会被 CF 掐断。
-- **安全可分级（无繁琐 2FA）**：
+- **安全可分级**：
   - 启动档位 `--mode readonly | workspace | full`
   - 可选独立 `READONLY_TOKEN`（`full` 模式下也只允许调用只读工具）
   - 可选 `ALLOW_COMMANDS` / `DENY_PATTERNS` 命令策略 + 脱敏 JSONL 审计日志（绝不记录命令参数、文件内容与令牌）
   - `os.Root` 工作区硬隔离，防软链接逃逸与竞态
 - **开箱即用**：`CFmcp init` 生成 `.env` 与高熵令牌，`CFmcp service install` 自动注册开机自启（`systemd` / `runit` / `launchd` / Windows 计划任务）；Windows 下自动将 GBK/GB18030 中文输出转码为 UTF-8，且 `cmd.exe /d /c` 禁用 AutoRun、支持 `shell="powershell"`。
+
+---
+
+### 🤖 AI 一键全自动部署（推荐）
+
+如果你使用 Antigravity / Claude Code / Codex / Cursor 等具备终端或浏览器能力的 AI 工具，只需提前在浏览器登录好 **Cloudflare** 与 **Gemini**，然后直接复制下面这段话发送给 AI：
+
+```text
+帮我部署 https://github.com/Syntheticlight/CFmcp 到本机（或我指定的 SSH 机器），用我浏览器里的 Cloudflare Tunnel 自动配好域名路由和开机自启；再帮我接入 Gemini 网页端（打开 https://gemini.google.com/customize/connectors?hl=en 点 Create custom app），最后跑一次连通测试告诉我。
+```
+
+> 若选择免域名试玩（`CFmcp --quick-tunnel`），请确保本机已安装 `cloudflared`（Windows：`winget install Cloudflare.cloudflared`；macOS：`brew install cloudflared`）。
 
 ---
 
@@ -136,7 +148,7 @@ docker compose up -d
 <a name="english-documentation"></a>
 ## English Documentation
 
-`CFmcp` (formerly `2cfa-mcp`) is an ultra-lightweight (~10–15 MB RAM), single-binary Go remote **Model Context Protocol (MCP)** server engineered natively for **Cloudflare Tunnel**, **Cloudflare Access Zero Trust**, **Gemini Connected Apps**, **ChatGPT Web**, and **Claude**.
+`CFmcp` is an ultra-lightweight (~10–15 MB RAM), single-binary Go remote **Model Context Protocol (MCP)** server engineered natively for **Cloudflare Tunnel**, **Cloudflare Access Zero Trust**, **Gemini Connected Apps**, **ChatGPT Web**, and **Claude**.
 
 ### Highlights
 - **Cloudflare Native**:
@@ -145,8 +157,18 @@ docker compose up -d
   - **Cloudflare Access JWT** — stdlib-only RSA/ECDSA JWKS verification (`CF-Access-Jwt-Assertion` / `CF_Authorization`) with optional or required enforcement.
   - `CFmcp tunnel status` — probes local `cloudflared` `/ready` & HA connections; logs/audit record verified `CF-Ray` and Access identity.
 - **Built for Remote Reliability**: Streamable HTTP (30s heartbeat) + legacy SSE, `HEAD` probe fast-path, `WithRecovery()`, async background tasks (`start_task`/`task_status`/`stop_task`) that bypass Cloudflare's 100s timeout, and Windows GB18030→UTF-8 auto-decoding.
-- **Practical Security Without 2FA Friction**: `--mode readonly | workspace | full`, optional `READONLY_TOKEN` RBAC, `ALLOW_COMMANDS` / `DENY_PATTERNS`, redacted JSONL audit logs, `os.Root` workspace confinement, and SHA-256 constant-time token comparison.
+- **Layered Practical Security**: `--mode readonly | workspace | full`, optional `READONLY_TOKEN` RBAC, `ALLOW_COMMANDS` / `DENY_PATTERNS`, redacted JSONL audit logs, `os.Root` workspace confinement, and SHA-256 constant-time token comparison.
 - **Declarative Tool Recipes (`tools.yaml`)**: Expose validated, safe custom MCP tools without granting raw shell access.
+
+### AI Agent Quick Deploy (Recommended)
+
+Sign in to **Cloudflare** and **Gemini** in your browser, then paste this prompt into Antigravity, Claude Code, Codex, or Cursor:
+
+```text
+Deploy https://github.com/Syntheticlight/CFmcp on this machine (or my specified SSH host), configure a Cloudflare Tunnel route and auto-start service using my logged-in Cloudflare browser, connect it in Gemini (https://gemini.google.com/customize/connectors?hl=en -> Create custom app), and run a read-only connectivity check.
+```
+
+> Using `--quick-tunnel` without a domain requires `cloudflared` in `PATH` (`winget install Cloudflare.cloudflared` on Windows, `brew install cloudflared` on macOS).
 
 ### Quick Start
 ```bash

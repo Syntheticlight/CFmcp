@@ -37,7 +37,7 @@ func TestAuthenticate(t *testing.T) {
 		{"health check unauthenticated", "/health", "", "", http.StatusOK},
 		{"healthz check unauthenticated", "/healthz", "", "", http.StatusOK},
 		{"no token provided", "/sse", "", "", http.StatusUnauthorized},
-		{"gate path requires auth", "/gate", "", "", http.StatusUnauthorized},
+		{"unauthenticated protected path", "/admin", "", "", http.StatusUnauthorized},
 		{"invalid bearer token", "/sse", "Authorization", "Bearer wrong-token", http.StatusUnauthorized},
 		{"valid bearer token", "/sse", "Authorization", "Bearer " + secretToken, http.StatusOK},
 		{"valid lowercase bearer token", "/sse", "Authorization", "bearer " + secretToken, http.StatusOK},

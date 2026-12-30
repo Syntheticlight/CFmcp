@@ -12,7 +12,7 @@ Please do **not** open a public issue for a security vulnerability. See [SECURIT
 
 Requirements:
 
-- Go 1.26.8 or newer
+- Go 1.26.12 or newer
 
 Before opening a pull request, run:
 

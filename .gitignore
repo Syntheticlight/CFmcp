@@ -4,16 +4,10 @@ bin/
 *.exe
 CFmcp
 CFmcp-*
-2cfa-mcp
-2cfa-mcp-*
-qnmcp
-qnmcp-*
 
 # Logs
 *.log
 CFmcp.log
-2cfa-mcp.log
-qnmcp.log
 
 # Local environment files
 .env

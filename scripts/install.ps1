@@ -31,6 +31,9 @@ try {
         [Environment]::SetEnvironmentVariable('Path', ($InstallDir + ';' + $UserPath).TrimEnd(';'), 'User')
         Write-Host "==> Added $InstallDir to User PATH"
     }
+    if (($env:Path -split ';') -notcontains $InstallDir) {
+        $env:Path = ($InstallDir + ';' + $env:Path).TrimEnd(';')
+    }
 
     Write-Host "==> Installed CFmcp to $Target (SHA-256 verified)"
     & $Target version

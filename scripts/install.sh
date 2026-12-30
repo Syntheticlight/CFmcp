@@ -63,6 +63,13 @@ mkdir -p "$INSTALL_DIR"
 chmod +x "${TMP_DIR}/${ASSET}"
 mv -f "${TMP_DIR}/${ASSET}" "${INSTALL_DIR}/CFmcp"
 echo "==> Installed CFmcp to ${INSTALL_DIR}/CFmcp (SHA-256 verified)"
+case ":${PATH}:" in
+  *":${INSTALL_DIR}:"*) ;;
+  *)
+    echo "==> Note: ${INSTALL_DIR} is not in your current PATH."
+    echo "    Add it with: export PATH=\"${INSTALL_DIR}:\$PATH\""
+    ;;
+esac
 "${INSTALL_DIR}/CFmcp" version || true
 echo ""
 echo "Quick start:"

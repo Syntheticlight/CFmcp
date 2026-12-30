@@ -12,7 +12,7 @@
 
 ## Security impact
 
-<!-- Note any authentication, 2FA, command execution, filesystem, networking, updater, or secret-handling impact. Write "None" if not applicable. -->
+<!-- Note any authentication, command execution, filesystem, networking, updater, or secret-handling impact. Write "None" if not applicable. -->
 
 ## Checklist
 

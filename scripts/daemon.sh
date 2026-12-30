@@ -25,11 +25,14 @@ HOST="${HOST:-}"
 PORT="${PORT:-2232}"
 SERVER_NAME="${SERVER_NAME:-CFmcp}"
 AUTH_TOKEN="${AUTH_TOKEN:-}"
+READONLY_TOKEN="${READONLY_TOKEN:-}"
+CF_ACCESS_TEAM_DOMAIN="${CF_ACCESS_TEAM_DOMAIN:-}"
+CF_ACCESS_AUD="${CF_ACCESS_AUD:-}"
 WORKSPACE_PATH="${WORKSPACE_PATH:-${ROOT_DIR}/workspace}"
 EXEC_TIMEOUT="${EXEC_TIMEOUT:-120}"
 
-if [ -z "${AUTH_TOKEN}" ]; then
-    echo "[ERROR] AUTH_TOKEN is not set! Please set AUTH_TOKEN in .env or environment."
+if [ -z "${AUTH_TOKEN}" ] && [ -z "${READONLY_TOKEN}" ] && { [ -z "${CF_ACCESS_TEAM_DOMAIN}" ] || [ -z "${CF_ACCESS_AUD}" ]; }; then
+    echo "[ERROR] Configure AUTH_TOKEN, READONLY_TOKEN, or Cloudflare Access (CF_ACCESS_TEAM_DOMAIN + CF_ACCESS_AUD) in .env or environment."
     exit 1
 fi
 
@@ -236,11 +239,14 @@ case "$1" in
         if [ -n "${PREFIX}" ] || [ -d "/data/data/com.termux/files/usr/bin" ]; then
             ARCH="android-arm64"
         else
+            UNAME_S=$(uname -s | tr '[:upper:]' '[:lower:]')
             UNAME_M=$(uname -m)
-            case "${UNAME_M}" in
-                x86_64|amd64) ARCH="linux-amd64" ;;
-                aarch64|arm64) ARCH="linux-arm64" ;;
-                *) echo "[ERROR] Unsupported architecture: ${UNAME_M}"; exit 1 ;;
+            case "${UNAME_S}/${UNAME_M}" in
+                linux/x86_64|linux/amd64)   ARCH="linux-amd64" ;;
+                linux/aarch64|linux/arm64)  ARCH="linux-arm64" ;;
+                darwin/x86_64|darwin/amd64) ARCH="darwin-amd64" ;;
+                darwin/arm64)               ARCH="darwin-arm64" ;;
+                *) echo "[ERROR] Unsupported platform: ${UNAME_S}/${UNAME_M}"; exit 1 ;;
             esac
         fi
 
